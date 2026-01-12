@@ -1,0 +1,580 @@
+import React, { useState, useEffect, useRef } from 'react'
+import { Table, Button, Space, Tag, message, Select, Empty, Upload, Modal, Form, Progress, Card, Alert, Popconfirm, Checkbox } from 'antd'
+import { UploadOutlined, DeleteOutlined, ThunderboltOutlined } from '@ant-design/icons'
+import { useNavigate } from 'react-router-dom'
+import api from '../../services/api'
+import dayjs from 'dayjs'
+
+const GradingCenter = () => {
+  const [loading, setLoading] = useState(true)
+  const [uploadModalVisible, setUploadModalVisible] = useState(false)
+  const [uploadMode, setUploadMode] = useState('single')
+  const [fileList, setFileList] = useState([])
+  const [batchUploading, setBatchUploading] = useState(false)
+  const [batchProgress, setBatchProgress] = useState({ total: 0, completed: 0, current: '' })
+  const [batchResults, setBatchResults] = useState([])
+  const [autoGrade, setAutoGrade] = useState(true) // 是否立即批改
+  const [selectedRowKeys, setSelectedRowKeys] = useState([])
+  const [batchGrading, setBatchGrading] = useState(false)
+  const [form] = Form.useForm()
+  const navigate = useNavigate()
+  const processingRef = useRef(false) // 防止重复处理
+  const uploadTimeoutRef = useRef(null) // 用于延迟处理文件夹上传
+
+  useEffect(() => {
+    loadBatchResults()
+  }, [])
+
+  const loadBatchResults = async () => {
+    try {
+      setLoading(true)
+      const results = []
+
+      // 获取教师文档和批量批改结果
+      const gradingResultsResponse = await api.get('/grading/all-grading-results')
+      const gradingResults = Array.isArray(gradingResultsResponse.data) ? gradingResultsResponse.data : []
+      results.push(...gradingResults)
+
+      // 获取待批改的提交
+      try {
+        const todoResponse = await api.get('/grading/todo')
+        const todoItems = Array.isArray(todoResponse.data) ? todoResponse.data : []
+
+        // 转换为与grading results相同的格式
+        const formattedTodoItems = todoItems.map(item => ({
+          id: item.id,
+          type: 'submission',
+          filename: `${item.student_name || '学生'} - ${item.assignment_title || '作业'}`,
+          student_name: item.student_name || '-',
+          student_id: item.student_number || '-',
+          course_name: item.class_name || '-',
+          total_score: item.has_grading ? (item.grading_result?.total_score || 0) : 0,
+          created_at: item.submitted_at,
+          document_id: null,
+          batch_result_id: null,
+          submission_id: item.id, // 添加submission_id用于导航
+          is_graded: item.has_grading
+        }))
+
+        results.push(...formattedTodoItems)
+      } catch (error) {
+        console.warn('Failed to load todo items:', error)
+        // 不影响其他数据的加载
+      }
+
+      console.log('加载的批改结果:', results)
+      console.log('文档类型统计:', {
+        teacher_document: results.filter(r => r.type === 'teacher_document').length,
+        batch_result: results.filter(r => r.type === 'batch_result').length,
+        submission: results.filter(r => r.type === 'submission').length,
+        total: results.length
+      })
+      setBatchResults(results)
+    } catch (error) {
+      console.error('Failed to load grading results:', error)
+      setBatchResults([])
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleDelete = async (record) => {
+    try {
+      // 根据类型调用不同的删除API
+      if (record.type === 'teacher_document' && record.document_id) {
+        await api.delete(`/files/teacher/${record.document_id}`)
+        message.success('文档已删除')
+      } else if (record.type === 'batch_result' && record.batch_result_id) {
+        await api.delete(`/grading/batch-results/${record.batch_result_id}`)
+        message.success('批量批改结果已删除')
+      } else if (record.type === 'submission') {
+        message.warning('提交记录不支持删除操作')
+        return
+      } else {
+        message.warning('该类型的文档暂不支持删除')
+        return
+      }
+      // 刷新列表
+      loadBatchResults()
+    } catch (error) {
+      console.error('删除失败:', error)
+      message.error('删除失败：' + (error.response?.data?.detail || error.message || '未知错误'))
+    }
+  }
+
+
+  const handleBatchUpload = async (files) => {
+    // 防止重复处理
+    if (processingRef.current || batchUploading) {
+      return
+    }
+
+    // 去重：根据文件名去重
+    const uniqueFiles = []
+    const fileMap = new Map()
+    files.forEach(file => {
+      const key = file.name
+      if (!fileMap.has(key)) {
+        fileMap.set(key, file)
+        uniqueFiles.push(file)
+      }
+    })
+
+    const wordFiles = uniqueFiles.filter(file => {
+      const isLt10M = file.size / 1024 / 1024 < 10
+      return isLt10M
+    })
+
+    if (wordFiles.length === 0) {
+      message.error('未找到符合条件的文件（单个文件不超过10MB）')
+      return
+    }
+
+    processingRef.current = true
+    setBatchUploading(true)
+    setBatchProgress({ total: wordFiles.length, completed: 0, current: autoGrade ? '准备上传并批改...' : '准备上传...' })
+
+    try {
+      const formData = new FormData()
+      wordFiles.forEach(file => {
+        formData.append('files', file)
+      })
+      formData.append('auto_grade', autoGrade)
+
+      setBatchProgress({ total: wordFiles.length, completed: 0, current: autoGrade ? '正在上传并批改文件...' : '正在上传文件...' })
+      
+      const response = await api.post('/submissions/batch-upload', formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 600000,
+        onUploadProgress: (progressEvent) => {
+          if (progressEvent.total) {
+            const percent = Math.round((progressEvent.loaded * 100) / progressEvent.total)
+            setBatchProgress(prev => ({ ...prev, current: autoGrade ? `上传中 ${percent}%` : `上传中 ${percent}%` }))
+          }
+        }
+      })
+      
+      // 更新处理结果
+      setBatchProgress(prev => ({ 
+        ...prev, 
+        completed: response.data?.success_count || 0,
+        current: autoGrade ? '批改完成' : '上传完成'
+      }))
+
+      if (autoGrade) {
+        message.success(`成功批改 ${response.data?.success_count || 0} 个文件`)
+        if (response.data?.error_count > 0) {
+          message.warning(`${response.data.error_count} 个文件批改失败`)
+        }
+      } else {
+        message.success(`成功上传 ${response.data?.success_count || 0} 个文件`)
+        if (response.data?.error_count > 0) {
+          message.warning(`${response.data.error_count} 个文件上传失败`)
+        }
+        message.info('文件已上传，可以使用"批量批改"功能进行批改', 5)
+      }
+
+      // 显示批改结果并保存ID
+      if (response.data?.results && response.data.results.length > 0) {
+        const successResults = response.data.results.filter(r => r.success && r.batch_result_id)
+        if (successResults.length > 0 && autoGrade) {
+          const resultText = successResults.map(r => {
+            const result = r.grading_result
+            return `${r.filename}: 总分 ${result.total_score} 分`
+          }).join('\n')
+          message.success(`批改完成！共 ${successResults.length} 个文件`, 3)
+          
+          // 提示可以查看结果
+          message.info('批改结果已保存，可以在列表中查看和手动调整', 5)
+        }
+      }
+
+      setUploadModalVisible(false)
+      setFileList([])
+      form.resetFields()
+      // 刷新批改结果列表（如果存在）
+      loadBatchResults()
+    } catch (error) {
+      console.error('批量上传失败:', error)
+      message.error('批量上传失败：' + (error.response?.data?.detail || error.message || '未知错误'))
+    } finally {
+      setBatchUploading(false)
+      setBatchProgress({ total: 0, completed: 0, current: '' })
+      processingRef.current = false
+    }
+  }
+
+  const handleBatchGrade = async () => {
+    if (selectedRowKeys.length === 0) {
+      message.warning('请至少选择一个文档进行批改')
+      return
+    }
+
+    // 只选择 batch_result 类型的记录
+    const batchResultIds = batchResults
+      .filter(r => selectedRowKeys.includes(r.id) && r.type === 'batch_result' && r.batch_result_id)
+      .map(r => r.batch_result_id)
+
+    if (batchResultIds.length === 0) {
+      message.warning('请选择批量批改结果类型的文档')
+      return
+    }
+
+    setBatchGrading(true)
+    try {
+      await api.post('/grading/batch-results/batch-grade', batchResultIds)
+      message.success(`已开始批量批改 ${batchResultIds.length} 个文档`)
+      setSelectedRowKeys([])
+      // 延迟刷新，给后台任务一些时间
+      setTimeout(() => {
+        loadBatchResults()
+      }, 2000)
+    } catch (error) {
+      console.error('批量批改失败:', error)
+      message.error('批量批改失败：' + (error.response?.data?.detail || error.message || '未知错误'))
+    } finally {
+      setBatchGrading(false)
+    }
+  }
+
+  const handleBatchDelete = async () => {
+    if (selectedRowKeys.length === 0) {
+      message.warning('请至少选择一个记录进行删除')
+      return
+    }
+
+    // 准备要删除的记录列表
+    const recordsToDelete = batchResults
+      .filter(r => selectedRowKeys.includes(r.id))
+      .map(r => ({
+        id: r.type === 'teacher_document' ? r.document_id : r.batch_result_id,
+        type: r.type
+      }))
+
+    if (recordsToDelete.length === 0) {
+      message.warning('没有找到有效的记录进行删除')
+      return
+    }
+
+    // 确认删除
+    Modal.confirm({
+      title: '确认批量删除',
+      content: `确定要删除选中的 ${recordsToDelete.length} 个记录吗？此操作不可恢复。`,
+      okText: '确定删除',
+      cancelText: '取消',
+      okType: 'danger',
+      onOk: async () => {
+        try {
+          const response = await api.post('/grading/batch-delete', recordsToDelete)
+
+          if (response.data.deleted_count > 0) {
+            message.success(response.data.message)
+          }
+
+          if (response.data.error_count > 0) {
+            message.warning(`${response.data.error_count} 个记录删除失败，请查看控制台了解详情`)
+            console.error('批量删除错误:', response.data.errors)
+          }
+
+          // 刷新列表
+          setSelectedRowKeys([])
+          loadBatchResults()
+        } catch (error) {
+          console.error('批量删除失败:', error)
+          message.error('批量删除失败：' + (error.response?.data?.detail || error.message || '未知错误'))
+        }
+      }
+    })
+  }
+
+
+  const rowSelection = {
+    selectedRowKeys,
+    onChange: setSelectedRowKeys,
+    getCheckboxProps: (record) => ({
+      disabled: record.type !== 'batch_result' && record.type !== 'teacher_document', // 只允许选择batch_result和teacher_document类型
+    }),
+  }
+
+  return (
+    <div>
+      <div style={{ marginBottom: 16, display: 'flex', gap: 16 }}>
+        <Button
+          type="primary"
+          icon={<UploadOutlined />}
+          onClick={() => setUploadModalVisible(true)}
+        >
+          批量上传报告
+        </Button>
+        <Button
+          type="default"
+          icon={<ThunderboltOutlined />}
+          onClick={handleBatchGrade}
+          disabled={selectedRowKeys.length === 0 || batchGrading}
+          loading={batchGrading}
+        >
+          批量批改 ({selectedRowKeys.length})
+        </Button>
+        <Button
+          danger
+          icon={<DeleteOutlined />}
+          onClick={handleBatchDelete}
+          disabled={selectedRowKeys.length === 0}
+        >
+          批量删除 ({selectedRowKeys.length})
+        </Button>
+      </div>
+
+      <Table
+        rowSelection={rowSelection}
+        columns={[
+          {
+            title: '文件名',
+            dataIndex: 'filename',
+            key: 'filename',
+          },
+          {
+            title: '学生姓名',
+            dataIndex: 'student_name',
+            key: 'student_name',
+          },
+          {
+            title: '学号',
+            dataIndex: 'student_id',
+            key: 'student_id',
+          },
+          {
+            title: '课程',
+            dataIndex: 'course_name',
+            key: 'course_name',
+          },
+          {
+            title: '总分',
+            dataIndex: 'total_score',
+            key: 'total_score',
+            render: (score) => {
+              if (score === null || score === undefined || score === 0) {
+                return <Tag color="orange">未批改</Tag>
+              }
+              return <strong style={{ color: '#1890ff' }}>{score}</strong>
+            },
+          },
+          {
+            title: '批改时间',
+            dataIndex: 'created_at',
+            key: 'created_at',
+            render: (text) => text ? dayjs(text).format('YYYY-MM-DD HH:mm') : '-',
+          },
+                  {
+                    title: '操作',
+                    key: 'action',
+                    width: 200,
+                    render: (_, record) => {
+                      // 调试：打印记录信息
+                      const isTeacherDocument = record.type === 'teacher_document'
+                      const isBatchResult = record.type === 'batch_result'
+                      const hasDocumentId = record.document_id !== null && record.document_id !== undefined
+                      const hasBatchResultId = record.batch_result_id !== null && record.batch_result_id !== undefined
+                      const canDelete = (isTeacherDocument && hasDocumentId) || (isBatchResult && hasBatchResultId)
+                      
+                      return (
+                        <Space size="small">
+                          <Button
+                            type="link"
+                            size="small"
+                            onClick={() => {
+                              // 根据类型跳转到不同的路由
+                              if (record.type === 'teacher_document' && record.document_id) {
+                                navigate(`/teacher/grading/document/${record.document_id}`)
+                              } else if (record.type === 'batch_result' && record.batch_result_id) {
+                                navigate(`/teacher/grading/batch/${record.batch_result_id}`)
+                              } else if (record.type === 'submission' && record.submission_id) {
+                                navigate(`/teacher/grading/${record.submission_id}`)
+                              } else {
+                                message.warning('无法确定文档类型')
+                              }
+                            }}
+                          >
+                            查看并批改
+                          </Button>
+                          {canDelete && (
+                            <Popconfirm
+                              title="确定要删除这个记录吗？"
+                              description="删除后将无法恢复，请谨慎操作。"
+                              onConfirm={() => handleDelete(record)}
+                              okText="确定"
+                              cancelText="取消"
+                            >
+                              <Button
+                                type="link"
+                                danger
+                                size="small"
+                                icon={<DeleteOutlined />}
+                              >
+                                删除
+                              </Button>
+                            </Popconfirm>
+                          )}
+                        </Space>
+                      )
+                    },
+                  },
+        ]}
+        dataSource={batchResults}
+        rowKey="id"
+        pagination={{ pageSize: 10 }}
+        loading={loading}
+        locale={{
+          emptyText: batchResults.length === 0 ? '暂无批量批改结果' : undefined
+        }}
+      />
+
+      <Modal
+        title="批量上传报告"
+        open={uploadModalVisible}
+        onCancel={() => {
+          if (!batchUploading && !processingRef.current) {
+            // 清除定时器
+            if (uploadTimeoutRef.current) {
+              clearTimeout(uploadTimeoutRef.current)
+              uploadTimeoutRef.current = null
+            }
+            setUploadModalVisible(false)
+            setFileList([])
+            form.resetFields()
+            processingRef.current = false
+          }
+        }}
+        footer={null}
+        width={600}
+      >
+        <Form form={form} layout="vertical">
+          <Form.Item label="上传选项">
+            <Checkbox
+              checked={autoGrade}
+              onChange={(e) => setAutoGrade(e.target.checked)}
+              disabled={batchUploading}
+            >
+              上传后立即批改
+            </Checkbox>
+          </Form.Item>
+          <Form.Item label="上传文件">
+            <Alert
+              message="提示"
+              description={autoGrade 
+                ? "上传文件后会自动进行批改。支持单个文件或文件夹批量上传。"
+                : "上传文件后仅保存文件，不会自动批改。可以使用批量批改功能进行批改。支持单个文件或文件夹批量上传。"}
+              type="info"
+              showIcon
+              style={{ marginBottom: 12 }}
+            />
+            <Upload
+              directory={uploadMode === 'batch'}
+              fileList={fileList}
+              beforeUpload={() => false}
+              onChange={(info) => {
+                // 如果正在处理，忽略新的变化
+                if (processingRef.current || batchUploading) {
+                  return
+                }
+
+                if (uploadMode === 'batch' && info.fileList.length > 0) {
+                  // 文件夹模式：延迟处理，等待所有文件都添加完成
+                  // 清除之前的定时器
+                  if (uploadTimeoutRef.current) {
+                    clearTimeout(uploadTimeoutRef.current)
+                  }
+                  
+                  // 设置新的定时器，延迟500ms处理（给文件列表足够时间更新）
+                  uploadTimeoutRef.current = setTimeout(() => {
+                    const files = info.fileList
+                      .map(item => item.originFileObj)
+                      .filter(Boolean)
+                    
+                    if (files.length > 0 && !processingRef.current && !batchUploading) {
+                      setFileList([])
+                      handleBatchUpload(files)
+                    }
+                    uploadTimeoutRef.current = null
+                  }, 500)
+                } else if (uploadMode === 'single' && info.fileList.length > 0) {
+                  // 单个文件模式：选择文件后自动批改
+                  const file = info.fileList[info.fileList.length - 1]?.originFileObj
+                  if (file && !processingRef.current && !batchUploading) {
+                    setFileList([])
+                    handleBatchUpload([file])
+                  }
+                } else {
+                  setFileList(info.fileList)
+                }
+              }}
+              onDrop={(e) => {
+                if (!batchUploading && !processingRef.current) {
+                  handleBatchUpload(Array.from(e.dataTransfer.files))
+                }
+              }}
+              showUploadList={uploadMode === 'single'}
+              drag
+            >
+              <p className="ant-upload-drag-icon">
+                <UploadOutlined />
+              </p>
+              <p className="ant-upload-text">
+                {uploadMode === 'single' 
+                  ? '点击或拖拽文件到此区域上传' 
+                  : '点击或拖拽文件夹到此区域批量上传'}
+              </p>
+              <p className="ant-upload-hint">
+                支持任意格式文件，单个文件不超过 10MB
+              </p>
+            </Upload>
+            <div style={{ marginTop: 12 }}>
+              <Space>
+                <Button 
+                  type={uploadMode === 'single' ? 'primary' : 'default'}
+                  size="small"
+                  onClick={() => setUploadMode('single')}
+                  disabled={batchUploading}
+                >
+                  单个文件
+                </Button>
+                <Button 
+                  type={uploadMode === 'batch' ? 'primary' : 'default'}
+                  size="small"
+                  onClick={() => setUploadMode('batch')}
+                  disabled={batchUploading}
+                >
+                  文件夹上传
+                </Button>
+              </Space>
+            </div>
+          </Form.Item>
+
+          {batchUploading && (
+            <Form.Item>
+              <Card>
+                <div style={{ marginBottom: 8 }}>
+                  <span>上传进度：</span>
+                  <span>{batchProgress.completed} / {batchProgress.total}</span>
+                </div>
+                {batchProgress.current && (
+                  <div style={{ marginBottom: 8, color: '#999', fontSize: '12px' }}>
+                    {batchProgress.current}
+                  </div>
+                )}
+                <Progress 
+                  percent={batchProgress.total > 0 ? Math.round((batchProgress.completed / batchProgress.total) * 100) : 0}
+                  status="active"
+                />
+              </Card>
+            </Form.Item>
+          )}
+        </Form>
+      </Modal>
+
+    </div>
+  )
+}
+
+export default GradingCenter
+
