@@ -1,8 +1,8 @@
 import React, { useState, useEffect } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
-import { Card, Row, Col, Form, InputNumber, Input, Button, Collapse, message, Space, Tag, Descriptions, Modal, List, Select, Table, Alert, Progress, Divider } from 'antd'
-import { ArrowLeftOutlined, CheckOutlined, CloseOutlined, EditOutlined, SearchOutlined, ReloadOutlined, FileSearchOutlined, FileTextOutlined } from '@ant-design/icons'
-import api from '../../services/api'
+import { Card, Row, Col, Form, InputNumber, Input, Button, Collapse, message, Space, Tag, Descriptions, Modal, Table, Alert, Progress, Divider } from 'antd'
+import { ArrowLeftOutlined, CheckOutlined, CloseOutlined, EditOutlined, ReloadOutlined, FileSearchOutlined, FileTextOutlined } from '@ant-design/icons'
+import api, { getErrorMessage } from '../../services/api'
 
 const { Panel } = Collapse
 const { TextArea } = Input
@@ -21,16 +21,12 @@ const GradingWorkspace = () => {
   const [metadataModalVisible, setMetadataModalVisible] = useState(false)
   const [metadataForm] = Form.useForm()
   const [metadataLoading, setMetadataLoading] = useState(false)
-  const [commentLibrary, setCommentLibrary] = useState([])
-  const [commentSearch, setCommentSearch] = useState('')
-  const [commentCategory, setCommentCategory] = useState(null)
-  const [commentModalVisible, setCommentModalVisible] = useState(false)
   const [sections, setSections] = useState([])
   const [similarityResult, setSimilarityResult] = useState(null)
   const [similarityLoading, setSimilarityLoading] = useState(false)
-  const [similarityCheckScope, setSimilarityCheckScope] = useState('assignment')
   const [gradingStatus, setGradingStatus] = useState(null) // 'idle', 'grading', 'completed'
   const [pollingInterval, setPollingInterval] = useState(null)
+  const [gradingCompletedShown, setGradingCompletedShown] = useState(false) // 防止重复显示批改完成消息
   const [gradingRules, setGradingRules] = useState([]) // 动态评分规则
   const [totalScore, setTotalScore] = useState(0) // 总分
   const isDocumentMode = !!documentId // 是否为文档模式
@@ -46,7 +42,6 @@ const GradingWorkspace = () => {
         loadData()
       })
     }
-    loadCommentLibrary()
     loadSimilarityResult() // 加载查重结果（如果有的话）
 
     // 清理函数
@@ -158,25 +153,52 @@ const GradingWorkspace = () => {
       }
       
       initialValues.overall_comment = resultRes.data.overall_comment || ''
-      form.setFieldsValue(initialValues)
+
+      // 延迟设置表单值，确保Form组件已渲染
+      setTimeout(() => {
+        form.setFieldsValue(initialValues)
+
+        // 计算初始总分
+        if (gradingRules.length > 0) {
+          let total = 0
+          gradingRules.forEach(rule => {
+            const sectionType = rule.section_type
+            const scoreKey = `score_${sectionType}`
+            const score = parseFloat(initialValues[scoreKey]) || 0
+            total += score
+          })
+          setTotalScore(total)
+        }
+      }, 100)
       
-      // 计算初始总分
-      if (gradingRules.length > 0) {
-        let total = 0
-        gradingRules.forEach(rule => {
-          const sectionType = rule.section_type
-          const scoreKey = `score_${sectionType}`
-          const score = parseFloat(initialValues[scoreKey]) || 0
-          total += score
-        })
-        setTotalScore(total)
-      }
-      
-      // 加载章节信息
+      // 加载章节信息 - 使用批改结果中的matched_sections（大模型智能匹配的章节）
       try {
-        const sectionsRes = await api.get(`/document/batch-results/${batchResultId}/sections`)
-        if (sectionsRes.data && sectionsRes.data.sections) {
-          setSections(sectionsRes.data.sections)
+        const gradingResult = resultRes.data
+        if (gradingResult.ai_analysis_json) {
+          const aiAnalysis = JSON.parse(gradingResult.ai_analysis_json)
+          if (aiAnalysis.matched_sections) {
+            // 转换为前端期望的格式
+            const matchedSections = Object.keys(aiAnalysis.matched_sections).map((sectionName, index) => ({
+              key: sectionName,
+              name: sectionName,
+              content: aiAnalysis.matched_sections[sectionName],
+              content_length: aiAnalysis.matched_sections[sectionName].length,
+              index: index
+            }))
+            setSections(matchedSections)
+          } else {
+            // 降级到原始sections API
+            const sectionsRes = await api.get(`/document/batch-results/${batchResultId}/sections`)
+            if (sectionsRes.data && sectionsRes.data.sections) {
+              setSections(sectionsRes.data.sections)
+            }
+          }
+        } else {
+          // 如果没有ai_analysis_json，降级到原始sections API
+          const sectionsRes = await api.get(`/document/batch-results/${batchResultId}/sections`)
+          if (sectionsRes.data && sectionsRes.data.sections) {
+            setSections(sectionsRes.data.sections)
+          }
         }
       } catch (error) {
         console.error('加载章节信息失败:', error)
@@ -185,11 +207,7 @@ const GradingWorkspace = () => {
 
       // 加载文档预览
       try {
-        const previewRes = await fetch(`/api/document/batch-results/${batchResultId}/preview`, {
-          headers: {
-            'Authorization': `Bearer ${localStorage.getItem('token')}`
-          }
-        })
+        const previewRes = await fetch(`/api/document/batch-results/${batchResultId}/preview`)
         const previewHtmlContent = await previewRes.text()
         setPreviewHtml(previewHtmlContent)
       } catch (error) {
@@ -202,7 +220,7 @@ const GradingWorkspace = () => {
         message.error('批改结果不存在')
         navigate('/teacher/grading')
       } else {
-        message.error('加载失败：' + (error.response?.data?.detail || error.message))
+        message.error('加载失败：' + getErrorMessage(error))
       }
     } finally {
       setLoading(false)
@@ -253,11 +271,7 @@ const GradingWorkspace = () => {
       
       // 加载预览
       try {
-        const previewRes = await fetch(`/api/document/teacher/${documentId}/preview`, {
-          headers: {
-            'Authorization': `Bearer ${sessionStorage.getItem('token')}`
-          }
-        })
+        const previewRes = await fetch(`/api/document/teacher/${documentId}/preview`)
         if (previewRes.ok) {
           const html = await previewRes.text()
           setPreviewHtml(html)
@@ -285,7 +299,7 @@ const GradingWorkspace = () => {
       }
     } catch (error) {
       console.error('加载文档数据失败:', error)
-      message.error('加载文档失败: ' + (error.response?.data?.detail || error.message))
+      message.error('加载文档失败: ' + getErrorMessage(error))
     } finally {
       setLoading(false)
     }
@@ -312,12 +326,12 @@ const GradingWorkspace = () => {
   }
   
   const startPolling = () => {
-    // 每3秒轮询一次
+    // 每5秒轮询一次
     const interval = setInterval(async () => {
       try {
         const submissionRes = await api.get(`/submissions/${id}`)
         const gradingResult = submissionRes.data?.grading_result
-        
+
         if (gradingResult && gradingResult.ai_analysis_json) {
           // 批改完成
           setGradingStatus('completed')
@@ -325,31 +339,19 @@ const GradingWorkspace = () => {
           setPollingInterval(null)
           // 重新加载数据
           loadData()
-          message.success('自动批改完成')
+          // 只有在首次检测到完成时才显示消息，避免重复显示
+          if (!gradingCompletedShown) {
+            setGradingCompletedShown(true)
+            message.success('自动批改完成')
+          }
         }
       } catch (error) {
         console.error('轮询批改状态失败:', error)
       }
-    }, 3000)
+    }, 5000)
     
     setPollingInterval(interval)
   }
-
-  const loadCommentLibrary = async () => {
-    try {
-      const params = {}
-      if (commentCategory) params.category = commentCategory
-      if (commentSearch) params.search = commentSearch
-      const response = await api.get('/comment-library', { params })
-      setCommentLibrary(Array.isArray(response.data) ? response.data : [])
-    } catch (error) {
-      console.error('Failed to load comment library:', error)
-    }
-  }
-
-  useEffect(() => {
-    loadCommentLibrary()
-  }, [commentCategory, commentSearch])
 
   const loadData = async () => {
     try {
@@ -378,11 +380,7 @@ const GradingWorkspace = () => {
       let previewHtmlContent = ''
       if (latestVersion) {
         try {
-          const previewRes = await fetch(`/api/document/submissions/${latestVersion.id}/preview`, {
-            headers: {
-              'Authorization': `Bearer ${localStorage.getItem('token')}`
-            }
-          })
+          const previewRes = await fetch(`/api/document/submissions/${latestVersion.id}/preview`)
           previewHtmlContent = await previewRes.text()
         } catch (error) {
           // 预览可能失败，忽略错误
@@ -398,7 +396,7 @@ const GradingWorkspace = () => {
       if (submissionRes.data?.grading_result) {
         const result = submissionRes.data.grading_result
         
-        // 优先使用manual_scores_json（动态评分结果）
+        // 使用 manual_scores_json（动态评分结果）
         if (result.manual_scores_json) {
           try {
             const manualScores = JSON.parse(result.manual_scores_json)
@@ -410,18 +408,6 @@ const GradingWorkspace = () => {
           } catch (e) {
             console.error('解析manual_scores_json失败:', e)
           }
-        }
-        
-        // 如果没有动态评分结果，使用旧的固定字段（向后兼容）
-        if (Object.keys(initialValues).length === 0) {
-          initialValues.score_terminology = result.score_terminology || 0
-          initialValues.score_history = result.score_history || 0
-          initialValues.score_theory = result.score_theory || 0
-          initialValues.score_application = result.score_application || 0
-          initialValues.score_trends = result.score_trends || 0
-          initialValues.score_references = result.score_references || 0
-          initialValues.score_structure = result.score_structure || 0
-          initialValues.score_language = result.score_language || 0
         }
         
         initialValues.overall_comment = result.overall_comment || ''
@@ -478,7 +464,7 @@ const GradingWorkspace = () => {
       }
     } catch (error) {
       console.error('加载数据失败:', error)
-      const errorMsg = error.response?.data?.detail || error.message || '未知错误'
+      const errorMsg = getErrorMessage(error)
       
       // 如果是404，说明数据不存在，这是正常的
       if (error.response?.status === 404) {
@@ -493,13 +479,32 @@ const GradingWorkspace = () => {
   }
   
   const handleEditMetadata = () => {
-    if (metadata) {
+    // 根据模式设置表单初始值
+    if (isBatchResultMode && batchResult) {
+      metadataForm.setFieldsValue({
+        student_id: batchResult.student_id || '',
+        student_name: batchResult.student_name || '',
+        course_name: batchResult.course_name || '',
+      })
+    } else if (isDocumentMode && document) {
+      let docMeta = {}
+      try {
+        docMeta = document.metadata_json ? (typeof document.metadata_json === 'string' ? JSON.parse(document.metadata_json) : document.metadata_json) : {}
+      } catch (e) {
+        console.warn('解析文档 metadata 失败', e)
+      }
+      metadataForm.setFieldsValue({
+        student_id: document.student_id || docMeta.student_id || '',
+        student_name: document.student_name || document.author || docMeta.student_name || '',
+        course_name: document.course_name || docMeta.course_name || '',
+        assignment_title: docMeta.assignment_title || '',
+        document_title: document.title || docMeta.document_title || '',
+      })
+    } else if (metadata) {
       metadataForm.setFieldsValue({
         student_id: metadata.student_id || '',
         student_name: metadata.student_name || '',
         course_name: metadata.course_name || '',
-        assignment_title: metadata.assignment_title || '',
-        document_title: metadata.document_title || '',
       })
     }
     setMetadataModalVisible(true)
@@ -510,21 +515,47 @@ const GradingWorkspace = () => {
       const values = await metadataForm.validateFields()
       setMetadataLoading(true)
       
-      const latestVersion = submission?.versions?.[submission.versions.length - 1]
-      if (!latestVersion) {
-        message.error('未找到提交版本')
-        return
+      if (isBatchResultMode) {
+        // 批量批改结果模式：直接写入 batch_grading_results 表的 student_name/student_id/course_name
+        await api.put(`/grading/batch-results/${batchResultId}/metadata`, {
+          student_name: values.student_name ?? '',
+          student_id: values.student_id ?? '',
+          course_name: values.course_name ?? '',
+        })
+        message.success('元数据更新成功')
+        setMetadataModalVisible(false)
+        await loadBatchResultData()
+      } else if (isDocumentMode) {
+        // 教师文档模式：调用 files 的 teacher 更新接口
+        // 映射：student_name/student_id/course_name -> 表字段；document_title -> title；assignment_title -> metadata_json
+        await api.put(`/files/teacher/${documentId}`, {
+          student_name: values.student_name ?? '',
+          student_id: values.student_id ?? '',
+          course_name: values.course_name ?? '',
+          title: values.document_title ?? document?.title ?? '',  // 同步到 document.title，保证展示一致
+          custom_fields: {
+            assignment_title: values.assignment_title ?? '',
+            document_title: values.document_title ?? '',
+          },
+        })
+        message.success('元数据更新成功')
+        setMetadataModalVisible(false)
+        await loadDocumentData()
+      } else {
+        // 提交模式：需要 submission.versions
+        const latestVersion = submission?.versions?.[submission.versions.length - 1]
+        if (!latestVersion) {
+          message.error('未找到提交版本')
+          return
+        }
+        await api.put(`/submissions/versions/${latestVersion.id}/metadata`, values)
+        message.success('元数据更新成功')
+        setMetadataModalVisible(false)
+        const metadataRes = await api.get(`/submissions/versions/${latestVersion.id}/metadata`)
+        setMetadata(metadataRes.data)
       }
-      
-      await api.put(`/submissions/versions/${latestVersion.id}/metadata`, values)
-      message.success('元数据更新成功')
-      setMetadataModalVisible(false)
-      
-      // Reload metadata
-      const metadataRes = await api.get(`/submissions/versions/${latestVersion.id}/metadata`)
-      setMetadata(metadataRes.data)
     } catch (error) {
-      message.error('更新失败：' + (error.response?.data?.detail || '未知错误'))
+      message.error('更新失败：' + getErrorMessage(error))
     } finally {
       setMetadataLoading(false)
     }
@@ -551,30 +582,10 @@ const GradingWorkspace = () => {
         }
       })
       
-      // 如果没有规则，使用旧的固定字段（向后兼容）
+      // 如果没有规则，提示用户配置规则
       if (Object.keys(scores).length === 0) {
-        const legacyMapping = {
-          'terminology': 'score_terminology',
-          'history': 'score_history',
-          'theory': 'score_theory',
-          'application': 'score_application',
-          'trends': 'score_trends',
-          'references': 'score_references',
-          'structure': 'score_structure',
-          'language': 'score_language'
-        }
-        
-        Object.keys(legacyMapping).forEach(key => {
-          const valueKey = legacyMapping[key]
-          if (values[valueKey] !== undefined) {
-            scores[key] = {
-              score: parseFloat(values[valueKey]) || 0,
-              max_score: 10.0,
-              comment: '',
-              rule_id: null
-            }
-          }
-        })
+        message.warning('没有找到评分规则，请先在规则配置页面创建规则')
+        return
       }
       
       if (isBatchResultMode) {
@@ -616,12 +627,15 @@ const GradingWorkspace = () => {
         navigate('/teacher/grading')
       }
     } catch (error) {
-      message.error('提交失败：' + (error.response?.data?.detail || '未知错误'))
+      message.error('提交失败：' + getErrorMessage(error))
     }
   }
 
   const handleAutoGrade = async () => {
     try {
+      // 重置完成标志，允许显示新的批改完成消息
+      setGradingCompletedShown(false)
+
       if (isDocumentMode) {
         if (!documentId) {
           message.error('文档ID不存在')
@@ -653,7 +667,7 @@ const GradingWorkspace = () => {
         startPolling()
       }
     } catch (error) {
-      message.error('启动自动批改失败：' + (error.response?.data?.detail || '未知错误'))
+      message.error('启动自动批改失败：' + getErrorMessage(error))
     }
   }
 
@@ -666,12 +680,16 @@ const GradingWorkspace = () => {
           clearInterval(interval)
           setPollingInterval(null)
           loadDocumentData()
-          message.success('自动批改完成')
+          // 只有在首次检测到完成时才显示消息，避免重复显示
+          if (!gradingCompletedShown) {
+            setGradingCompletedShown(true)
+            message.success('自动批改完成')
+          }
         }
       } catch (error) {
         console.error('轮询批改状态失败:', error)
       }
-    }, 3000)
+    }, 5000)
     setPollingInterval(interval)
   }
 
@@ -688,41 +706,17 @@ const GradingWorkspace = () => {
           clearInterval(interval)
           setPollingInterval(null)
           loadBatchResultData()
-          message.success('自动批改完成')
+          // 只有在首次检测到完成时才显示消息，避免重复显示
+          if (!gradingCompletedShown) {
+            setGradingCompletedShown(true)
+            message.success('自动批改完成')
+          }
         }
       } catch (error) {
         console.error('轮询批改状态失败:', error)
       }
-    }, 3000)
+    }, 5000)
     setPollingInterval(interval)
-  }
-
-  const handlePublish = async () => {
-    if (isDocumentMode) {
-      message.info('文档模式不支持发布功能')
-      return
-    }
-    try {
-      await api.post(`/grading/submissions/${id}/publish`)
-      message.success('已发布给学生')
-      navigate('/teacher/grading')
-    } catch (error) {
-      message.error('发布失败')
-    }
-  }
-
-  const handleRequestRevision = async () => {
-    if (isDocumentMode) {
-      message.info('文档模式不支持修改请求功能')
-      return
-    }
-    try {
-      await api.post(`/grading/submissions/${id}/request-revision`)
-      message.success('已要求学生修改')
-      navigate('/teacher/grading')
-    } catch (error) {
-      message.error('操作失败')
-    }
   }
 
   const handleExportPDF = async () => {
@@ -773,7 +767,7 @@ const GradingWorkspace = () => {
       }
     } catch (error) {
       console.error('导出失败:', error)
-      message.error('导出失败：' + (error.response?.data?.detail || '未知错误'))
+      message.error('导出失败：' + getErrorMessage(error))
     }
   }
 
@@ -807,19 +801,19 @@ const GradingWorkspace = () => {
       if (isBatchResultMode) {
         // 批量结果模式：使用批量结果查重API
         await api.post(`/similarity/batch-results/${batchResultId}/check`, null, {
-          params: { check_scope: similarityCheckScope }
+          params: { check_scope: 'all' }
         })
       } else {
         // 普通模式：使用提交查重API
         await api.post(`/similarity/submissions/${id}/check`, null, {
-          params: { check_scope: similarityCheckScope }
+          params: { check_scope: 'all' }
         })
       }
 
       message.success('查重完成')
       await loadSimilarityResult()
     } catch (error) {
-      message.error('查重失败：' + (error.response?.data?.detail || '未知错误'))
+      message.error('查重失败：' + getErrorMessage(error))
     } finally {
       setSimilarityLoading(false)
     }
@@ -943,30 +937,30 @@ const GradingWorkspace = () => {
           </Card>
 
           {sections.length > 0 && (
-            <Card 
+            <Card
               title={
                 <Space>
                   <FileTextOutlined />
-                  <span>文档章节内容</span>
+                  <span>文档章节内容（大模型智能匹配）</span>
                   <Tag color="blue">{sections.length} 个章节</Tag>
                 </Space>
-              } 
+              }
               style={{ marginBottom: 16 }}
             >
-              <Collapse defaultActiveKey={sections.map((_, index) => index.toString())}>
-                {sections.map((section, index) => (
-                  <Panel
-                    header={
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <span style={{ fontWeight: 'bold' }}>{section.name || section.key}</span>
-                        <Tag color="blue">{section.content_length || 0} 字</Tag>
-                      </div>
-                    }
-                    key={index.toString()}
-                  >
-                    <div style={{ 
-                      padding: '12px', 
-                      backgroundColor: '#fafafa', 
+              <Collapse
+                defaultActiveKey={sections.map((_, index) => index.toString())}
+                items={sections.map((section, index) => ({
+                  key: index.toString(),
+                  label: (
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span style={{ fontWeight: 'bold' }}>{section.name || section.key}</span>
+                      <Tag color="blue">{section.content_length || 0} 字</Tag>
+                    </div>
+                  ),
+                  children: (
+                    <div style={{
+                      padding: '12px',
+                      backgroundColor: '#fafafa',
                       borderRadius: '4px',
                       maxHeight: '500px',
                       overflowY: 'auto',
@@ -976,9 +970,9 @@ const GradingWorkspace = () => {
                     }}>
                       {section.content || section.preview || '暂无内容'}
                     </div>
-                  </Panel>
-                ))}
-              </Collapse>
+                  )
+                }))}
+              />
             </Card>
           )}
 
@@ -1005,17 +999,7 @@ const GradingWorkspace = () => {
             >
             <Space direction="vertical" style={{ width: '100%' }}>
               <Space>
-                <span>查重范围：</span>
-                <Select
-                  value={similarityCheckScope}
-                  onChange={setSimilarityCheckScope}
-                  style={{ width: 120 }}
-                  size="small"
-                >
-                  <Select.Option value="assignment">同一作业</Select.Option>
-                  <Select.Option value="course">同一课程</Select.Option>
-                  <Select.Option value="all">全部提交</Select.Option>
-                </Select>
+                <span>查重范围：全部提交</span>
                 <Button
                   type="primary"
                   size="small"
@@ -1310,69 +1294,10 @@ const GradingWorkspace = () => {
               )}
               
               <Form.Item name="overall_comment" label="总体评语" initialValue={isDocumentMode ? (aiResult?.grading_result?.improvement_suggestions || '') : (submission?.grading_result?.overall_comment || '')}>
-                <div>
-                  <div style={{ marginBottom: 8, display: 'flex', gap: 8 }}>
-                    <Select
-                      placeholder="选择分类"
-                      style={{ width: 120 }}
-                      allowClear
-                      value={commentCategory}
-                      onChange={setCommentCategory}
-                    >
-                      <Select.Option value="专业术语">专业术语</Select.Option>
-                      <Select.Option value="发展历史">发展历史</Select.Option>
-                      <Select.Option value="理论介绍">理论介绍</Select.Option>
-                      <Select.Option value="应用案例">应用案例</Select.Option>
-                      <Select.Option value="未来趋势">未来趋势</Select.Option>
-                      <Select.Option value="参考文献">参考文献</Select.Option>
-                      <Select.Option value="结构规范">结构规范</Select.Option>
-                      <Select.Option value="语言表达">语言表达</Select.Option>
-                      <Select.Option value="总体评语">总体评语</Select.Option>
-                    </Select>
-                    <Input
-                      placeholder="搜索评语..."
-                      prefix={<SearchOutlined />}
-                      value={commentSearch}
-                      onChange={(e) => setCommentSearch(e.target.value)}
-                      style={{ flex: 1 }}
-                    />
-                    <Button onClick={() => setCommentModalVisible(true)}>管理评语库</Button>
-                  </div>
-                  <TextArea 
-                    rows={4} 
-                    placeholder="输入总体评语，或从评语库中选择..."
-                    id="overall-comment-textarea"
-                  />
-                  {commentLibrary.length > 0 && (
-                    <Card size="small" style={{ marginTop: 8, maxHeight: 200, overflow: 'auto' }}>
-                      <List
-                        size="small"
-                        dataSource={commentLibrary.slice(0, 5)}
-                        renderItem={(item) => (
-                          <List.Item
-                            style={{ cursor: 'pointer', padding: '4px 8px' }}
-                            onClick={() => {
-                              const textarea = document.getElementById('overall-comment-textarea')
-                              if (textarea) {
-                                const currentValue = form.getFieldValue('overall_comment') || ''
-                                form.setFieldsValue({
-                                  overall_comment: currentValue + (currentValue ? '\n' : '') + item.content
-                                })
-                                // 记录使用
-                                api.post(`/comment-library/${item.id}/use`).catch(() => {})
-                              }
-                            }}
-                          >
-                            <div style={{ fontSize: '12px' }}>
-                              <Tag size="small">{item.category}</Tag>
-                              {item.content.length > 50 ? item.content.substring(0, 50) + '...' : item.content}
-                            </div>
-                          </List.Item>
-                        )}
-                      />
-                    </Card>
-                  )}
-                </div>
+                <TextArea
+                  rows={4}
+                  placeholder="输入总体评语"
+                />
               </Form.Item>
               <Form.Item>
                 <Space>
@@ -1395,16 +1320,6 @@ const GradingWorkspace = () => {
                     >
                       导出PDF
                     </Button>
-                  )}
-                  {!isDocumentMode && (
-                    <>
-                      <Button onClick={handlePublish} type="primary" ghost>
-                        发布给学生
-                      </Button>
-                      <Button onClick={handleRequestRevision}>
-                        要求修改
-                      </Button>
-                    </>
                   )}
                 </Space>
               </Form.Item>
@@ -1442,161 +1357,12 @@ const GradingWorkspace = () => {
           >
             <Input placeholder="请输入课程名称" />
           </Form.Item>
-          <Form.Item
-            name="assignment_title"
-            label="作业标题"
-          >
-            <Input placeholder="请输入作业标题" />
-          </Form.Item>
-          <Form.Item
-            name="document_title"
-            label="文档标题"
-          >
-            <Input placeholder="请输入文档标题（可选）" />
-          </Form.Item>
         </Form>
       </Modal>
 
-      <Modal
-        title="评语库管理"
-        open={commentModalVisible}
-        onCancel={() => {
-          setCommentModalVisible(false)
-        }}
-        footer={null}
-        width={800}
-      >
-        <CommentLibraryManager onClose={() => {
-          setCommentModalVisible(false)
-          loadCommentLibrary()
-        }} />
-      </Modal>
-    </div>
-  )
-}
-
-const CommentLibraryManager = ({ onClose }) => {
-  const [comments, setComments] = useState([])
-  const [loading, setLoading] = useState(true)
-  const [modalVisible, setModalVisible] = useState(false)
-  const [editingComment, setEditingComment] = useState(null)
-  const [form] = Form.useForm()
-
-  useEffect(() => {
-    loadComments()
-  }, [])
-
-  const loadComments = async () => {
-    try {
-      const response = await api.get('/comment-library')
-      setComments(Array.isArray(response.data) ? response.data : [])
-    } catch (error) {
-      console.error('Failed to load comments:', error)
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  const handleSubmit = async (values) => {
-    try {
-      if (editingComment) {
-        await api.put(`/comment-library/${editingComment.id}`, values)
-        message.success('更新成功')
-      } else {
-        await api.post('/comment-library', values)
-        message.success('创建成功')
-      }
-      setModalVisible(false)
-      setEditingComment(null)
-      form.resetFields()
-      loadComments()
-    } catch (error) {
-      message.error(editingComment ? '更新失败' : '创建失败')
-    }
-  }
-
-  const handleDelete = async (id) => {
-    try {
-      await api.delete(`/comment-library/${id}`)
-      message.success('删除成功')
-      loadComments()
-    } catch (error) {
-      message.error('删除失败')
-    }
-  }
-
-  const columns = [
-    { title: '分类', dataIndex: 'category', key: 'category' },
-    { title: '内容', dataIndex: 'content', key: 'content', ellipsis: true },
-    { title: '使用次数', dataIndex: 'usage_count', key: 'usage_count' },
-    {
-      title: '操作',
-      key: 'action',
-      render: (_, record) => (
-        <Space>
-          <Button type="link" onClick={() => {
-            setEditingComment(record)
-            form.setFieldsValue(record)
-            setModalVisible(true)
-          }}>编辑</Button>
-          <Button type="link" danger onClick={() => handleDelete(record.id)}>删除</Button>
-        </Space>
-      )
-    }
-  ]
-
-  return (
-    <div>
-      <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between' }}>
-        <Button type="primary" onClick={() => {
-          setEditingComment(null)
-          form.resetFields()
-          setModalVisible(true)
-        }}>添加评语</Button>
-      </div>
-
-      <Table
-        columns={columns}
-        dataSource={comments}
-        loading={loading}
-        rowKey="id"
-        pagination={{ pageSize: 10 }}
-      />
-
-      <Modal
-        title={editingComment ? "编辑评语" : "添加评语"}
-        open={modalVisible}
-        onCancel={() => {
-          setModalVisible(false)
-          setEditingComment(null)
-          form.resetFields()
-        }}
-        onOk={() => form.submit()}
-      >
-        <Form form={form} onFinish={handleSubmit} layout="vertical">
-          <Form.Item name="category" label="分类" rules={[{ required: true }]}>
-            <Select>
-              <Select.Option value="专业术语">专业术语</Select.Option>
-              <Select.Option value="发展历史">发展历史</Select.Option>
-              <Select.Option value="理论介绍">理论介绍</Select.Option>
-              <Select.Option value="应用案例">应用案例</Select.Option>
-              <Select.Option value="未来趋势">未来趋势</Select.Option>
-              <Select.Option value="参考文献">参考文献</Select.Option>
-              <Select.Option value="结构规范">结构规范</Select.Option>
-              <Select.Option value="语言表达">语言表达</Select.Option>
-              <Select.Option value="总体评语">总体评语</Select.Option>
-            </Select>
-          </Form.Item>
-          <Form.Item name="content" label="内容" rules={[{ required: true }]}>
-            <Input.TextArea rows={4} />
-          </Form.Item>
-        </Form>
-      </Modal>
     </div>
   )
 }
 
 export default GradingWorkspace
-
-
 

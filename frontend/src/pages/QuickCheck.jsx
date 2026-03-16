@@ -1,7 +1,7 @@
-import React, { useState } from 'react'
-import { Upload, Button, Card, Tabs, message, Progress, Table, Typography, Divider, Space, Tag, Collapse, Alert } from 'antd'
-import { UploadOutlined, FileTextOutlined, SearchOutlined, StarOutlined, DownloadOutlined } from '@ant-design/icons'
-import api from '../services/api'
+import React, { useState, useEffect } from 'react'
+import { Upload, Button, Card, Tabs, message, Progress, Table, Typography, Divider, Space, Tag, Collapse, Alert, Select, Popconfirm } from 'antd'
+import { UploadOutlined, FileTextOutlined, SearchOutlined, StarOutlined, DownloadOutlined, DatabaseOutlined, DeleteOutlined } from '@ant-design/icons'
+import api, { getErrorMessage } from '../services/api'
 import './QuickCheck.css'
 const { Title, Paragraph, Text } = Typography
 const { TabPane } = Tabs
@@ -21,26 +21,219 @@ const QuickCheck = () => {
   const [fileList, setFileList] = useState([])
   const [batchCompletedCount, setBatchCompletedCount] = useState(0)
   const [isBatchProcessing, setIsBatchProcessing] = useState(false) // 防止重复提交
+  const [streamProgress, setStreamProgress] = useState(null) // 实时查重进度
+  const [isCacheResult, setIsCacheResult] = useState(false) // 是否为缓存结果
+  const [resultTimestamp, setResultTimestamp] = useState(null) // 结果时间戳
+  const [maxDocs, setMaxDocs] = useState('') // 单文件查重对比文档数量，'' 表示全部
+  const [historyDocs, setHistoryDocs] = useState([]) // 历史文档列表
+  const [historyUploading, setHistoryUploading] = useState(false)
+  const [historyLoading, setHistoryLoading] = useState(false)
+  const [historyUploadMode, setHistoryUploadMode] = useState('single') // single | batch
+  const [duplicateThreshold, setDuplicateThreshold] = useState(0.98)
+
+  // 状态持久化key
+  const BATCH_STATE_KEY = 'quick_check_batch_state'
+  const SINGLE_RESULT_KEY = 'quick_check_single_result'
+
+  // 状态持久化函数
+  const saveBatchState = (state, isCache = false) => {
+    try {
+      localStorage.setItem(BATCH_STATE_KEY, JSON.stringify({
+        ...state,
+        timestamp: Date.now(),
+        version: '1.1',  // 版本号，用于后续兼容性检查
+        activeTab,
+        isCache: isCache  // 标记是否为缓存结果
+      }))
+    } catch (e) {
+      console.warn('保存批量状态失败:', e)
+    }
+  }
+
+  const loadBatchState = () => {
+    try {
+      const saved = localStorage.getItem(BATCH_STATE_KEY)
+      if (saved) {
+        const state = JSON.parse(saved)
+        const age = Date.now() - state.timestamp
+
+        // 缓存过期策略：30分钟自动过期
+        if (age > 30 * 60 * 1000) {
+          localStorage.removeItem(BATCH_STATE_KEY)
+          return null
+        }
+
+        // 版本兼容性检查
+        if (!state.version || state.version !== '1.1') {
+          // 旧版本数据，清理后返回null
+          localStorage.removeItem(BATCH_STATE_KEY)
+          return null
+        }
+
+        // 只恢复最近5分钟内的非处理中状态，或标记为缓存结果
+        const isRecent = age < 5 * 60 * 1000
+        if (isRecent && !state.isBatchProcessing) {
+          return { ...state, isCache: state.isCache || false }
+        } else if (state.batchResults && Object.keys(state.batchResults).length > 0) {
+          // 有结果的旧状态，标记为缓存结果
+          return { ...state, isCache: true }
+        } else {
+          // 无用的旧状态，清理
+          localStorage.removeItem(BATCH_STATE_KEY)
+          return null
+        }
+      }
+    } catch (e) {
+      console.warn('加载批量状态失败:', e)
+      // 出错时清理可能损坏的数据
+      localStorage.removeItem(BATCH_STATE_KEY)
+    }
+    return null
+  }
+
+  const clearBatchState = () => {
+    localStorage.removeItem(BATCH_STATE_KEY)
+  }
+
+  const saveSingleResult = (result) => {
+    try {
+      localStorage.setItem(SINGLE_RESULT_KEY, JSON.stringify({
+        result,
+        timestamp: Date.now(),
+        activeTab
+      }))
+    } catch (e) {
+      console.warn('保存单个结果失败:', e)
+    }
+  }
+
+  const loadSingleResult = () => {
+    try {
+      const saved = localStorage.getItem(SINGLE_RESULT_KEY)
+      if (saved) {
+        const data = JSON.parse(saved)
+        // 只恢复最近10分钟内的结果
+        if (Date.now() - data.timestamp < 10 * 60 * 1000 && data.activeTab === activeTab) {
+          return data.result
+        } else {
+          localStorage.removeItem(SINGLE_RESULT_KEY)
+        }
+      }
+    } catch (e) {
+      console.warn('加载单个结果失败:', e)
+    }
+    return null
+  }
+
+  const clearSingleResult = () => {
+    localStorage.removeItem(SINGLE_RESULT_KEY)
+  }
+
+  useEffect(() => {
+    if (activeTab === 'history') {
+      loadHistoryDocs()
+    }
+  }, [activeTab])
+
+  // 组件加载时恢复状态
+  useEffect(() => {
+    // 恢复批量处理状态
+    const batchState = loadBatchState()
+    if (batchState) {
+      setBatchUploadCount(batchState.batchUploadCount || 0)
+      setBatchCompletedCount(batchState.batchCompletedCount || 0)
+      setCurrentBatchFile(batchState.currentBatchFile || null)
+      setIsBatchProcessing(batchState.isBatchProcessing || false)
+
+      // 恢复批量结果
+      if (batchState.batchResults) {
+        const resultsMap = new Map()
+        Object.entries(batchState.batchResults).forEach(([key, value]) => {
+          resultsMap.set(key, value)
+        })
+        setBatchResults(resultsMap)
+      }
+
+      // 设置缓存状态和时间戳
+      setIsCacheResult(batchState.isCache || false)
+      setResultTimestamp(batchState.timestamp || null)
+
+      // 静默恢复状态，不显示消息提示
+    }
+
+    // 恢复单个文件结果
+    const singleResult = loadSingleResult()
+    if (singleResult) {
+      if (activeTab === 'check') {
+        setCheckResult(singleResult)
+      } else {
+        setScoreResult(singleResult)
+      }
+    }
+  }, [activeTab])
 
   const handleCheckSimilarity = async (file, silent = false) => {
+    // 检查文件类型
+    const isWordFile = file.name.toLowerCase().endsWith('.doc') || file.name.toLowerCase().endsWith('.docx')
+    if (!isWordFile) {
+      if (!silent) message.error('只支持上传.doc和.docx格式的Word文档！')
+      return null
+    }
+
     const isLt100M = file.size / 1024 / 1024 < 100
     if (!isLt100M) {
       if (!silent) message.error('文档大小不能超过100MB！')
       return null
     }
-    
+
     // 只在非批量模式下设置loading状态
     if (!silent) {
+      // 清理之前的批量状态，确保单个文件查重结果不被批量结果干扰
+      setBatchResults(new Map())
+      setBatchUploadCount(0)
+      setBatchCompletedCount(0)
+      setCurrentBatchFile(null)
+      clearBatchState() // 清理本地存储的批量状态
+
       setLoading(true)
       setUploadProgress(0)
       setUploadingFile(file.name)
+      setStreamProgress({ progress: 0, message: '开始上传文件...', status: 'active' })
       message.info(`开始上传文件：${file.name}`)
     }
-    
+
+    let eventSource = null
+
     try {
+      // 启动流式进度监听
+      if (!silent) {
+        eventSource = new EventSource(`${api.defaults.baseURL}/quick-check/similarity/stream`)
+
+        eventSource.onmessage = (event) => {
+          try {
+            const data = JSON.parse(event.data)
+            setStreamProgress({
+              progress: data.progress,
+              message: data.message,
+              status: data.status === 'error' ? 'exception' : data.status === 'completed' ? 'success' : 'active'
+            })
+          } catch (e) {
+            console.error('解析进度数据失败:', e)
+          }
+        }
+
+        eventSource.onerror = (error) => {
+          console.error('EventSource连接错误:', error)
+          setStreamProgress(prev => prev ? { ...prev, status: 'exception' } : null)
+        }
+      }
+
       const formData = new FormData()
       formData.append('file', file)
-      
+      if (maxDocs !== '' && maxDocs != null) {
+        formData.append('max_docs', String(maxDocs))
+      }
+
       const config = {
         headers: {},
         timeout: 300000, // 查重操作可能需要较长时间，设置为5分钟
@@ -48,20 +241,31 @@ const QuickCheck = () => {
           if (!silent && progressEvent.total) {
             const percentCompleted = Math.round((progressEvent.loaded * 100) / progressEvent.total)
             setUploadProgress(percentCompleted)
+            // 更新流式进度显示上传状态
+            setStreamProgress(prev => prev ? {
+              ...prev,
+              message: `上传中: ${percentCompleted}%`
+            } : { progress: percentCompleted, message: `上传中: ${percentCompleted}%`, status: 'active' })
           }
         },
       }
-      
+
       const response = await api.post('/quick-check/similarity', formData, config)
+
       if (!silent) {
         setCheckResult(response.data)
+        setStreamProgress({ progress: 100, message: '查重完成！', status: 'success' })
         message.success('查重完成！')
+        // 保存结果到本地存储
+        saveSingleResult(response.data)
       }
+
       return response.data
     } catch (error) {
       console.error('查重失败:', error)
       if (!silent) {
-        message.error(`查重失败：${error.response?.data?.detail || error.message || '请稍后重试'}`)
+        setStreamProgress(prev => prev ? { ...prev, status: 'exception', message: '查重失败' } : { progress: 0, message: '查重失败', status: 'exception' })
+        message.error(`查重失败：${getErrorMessage(error, '请稍后重试')}`)
       }
       return null
     } finally {
@@ -69,11 +273,26 @@ const QuickCheck = () => {
         setLoading(false)
         setUploadProgress(0)
         setUploadingFile(null)
+        // 延迟清除流式进度，让用户看到完成状态
+        setTimeout(() => {
+          setStreamProgress(null)
+        }, 2000)
+      }
+      // 关闭EventSource连接
+      if (eventSource) {
+        eventSource.close()
       }
     }
   }
 
   const handleScoreDocument = async (file, silent = false) => {
+    // 检查文件类型
+    const isWordFile = file.name.toLowerCase().endsWith('.doc') || file.name.toLowerCase().endsWith('.docx')
+    if (!isWordFile) {
+      if (!silent) message.error('只支持上传.doc和.docx格式的Word文档！')
+      return null
+    }
+
     const isLt100M = file.size / 1024 / 1024 < 100
     if (!isLt100M) {
       if (!silent) message.error('文档大小不能超过100MB！')
@@ -82,6 +301,13 @@ const QuickCheck = () => {
     
     // 只在非批量模式下设置loading状态
     if (!silent) {
+      // 清理之前的批量状态，确保评分结果不被批量结果干扰
+      setBatchResults(new Map())
+      setBatchUploadCount(0)
+      setBatchCompletedCount(0)
+      setCurrentBatchFile(null)
+      clearBatchState() // 清理本地存储的批量状态
+
       setLoading(true)
       setUploadProgress(0)
       setUploadingFile(file.name)
@@ -107,12 +333,14 @@ const QuickCheck = () => {
       if (!silent) {
         setScoreResult(response.data.score_result)
         message.success('评分完成！')
+        // 保存结果到本地存储
+        saveSingleResult(response.data.score_result)
       }
       return response.data
     } catch (error) {
       console.error('评分失败:', error)
       if (!silent) {
-        message.error(`评分失败：${error.response?.data?.detail || error.message || '请稍后重试'}`)
+        message.error(`评分失败：${getErrorMessage(error, '请稍后重试')}`)
       }
       return null
     } finally {
@@ -124,6 +352,91 @@ const QuickCheck = () => {
     }
   }
 
+  const loadHistoryDocs = async () => {
+    setHistoryLoading(true)
+    try {
+      const res = await api.get('/history-docs')
+      setHistoryDocs(res.data?.documents || [])
+    } catch (e) {
+      console.error('加载历史文档失败:', e)
+      message.error('加载历史文档失败')
+    } finally {
+      setHistoryLoading(false)
+    }
+  }
+
+  const handleDeleteHistoryDoc = async (docId) => {
+    try {
+      await api.delete(`/history-docs/${docId}`)
+      message.success('已删除')
+      loadHistoryDocs()
+    } catch (e) {
+      message.error(getErrorMessage(e, '删除失败'))
+    }
+  }
+
+  const handleUploadToHistory = async (file) => {
+    const isWord = file.name.toLowerCase().endsWith('.doc') || file.name.toLowerCase().endsWith('.docx')
+    if (!isWord) {
+      message.error('只支持.doc和.docx格式')
+      return false
+    }
+    if (file.size / 1024 / 1024 >= 100) {
+      message.error('文件大小不能超过100MB')
+      return false
+    }
+    setHistoryUploading(true)
+    try {
+      const formData = new FormData()
+      formData.append('file', file)
+      formData.append('duplicate_threshold', String(duplicateThreshold))
+      await api.post('/history-docs', formData, { headers: {}, timeout: 120000 })
+      message.success('已上传到历史文档库')
+      loadHistoryDocs()
+      return false
+    } catch (error) {
+      message.error(getErrorMessage(error, '上传失败'))
+      return false
+    } finally {
+      setHistoryUploading(false)
+    }
+  }
+
+  const handleBatchUploadToHistory = async (files) => {
+    const wordFiles = files.filter(f => {
+      const isWord = f.name.toLowerCase().endsWith('.doc') || f.name.toLowerCase().endsWith('.docx')
+      const isLt100M = f.size / 1024 / 1024 < 100
+      return isWord && isLt100M
+    })
+    if (wordFiles.length === 0) {
+      message.error('未找到符合条件的Word文档')
+      return
+    }
+    setHistoryUploading(true)
+    try {
+      const formData = new FormData()
+      wordFiles.forEach(f => formData.append('files', f))
+      formData.append('duplicate_threshold', String(duplicateThreshold))
+      const res = await api.post('/history-docs/batch', formData, {
+        headers: {},
+        timeout: 600000,
+        maxContentLength: Infinity,
+        maxBodyLength: Infinity,
+      })
+      const { success_count, failed_files } = res.data
+      if (failed_files?.length > 0) {
+        message.warning(`成功${success_count}个，失败${failed_files.length}个`)
+      } else {
+        message.success(`已上传${success_count}个文档到历史库`)
+      }
+      loadHistoryDocs()
+    } catch (error) {
+      message.error(getErrorMessage(error, '批量上传失败'))
+    } finally {
+      setHistoryUploading(false)
+    }
+  }
+
   const handleBatchUpload = async (files) => {
     // 防止重复提交
     if (isBatchProcessing) {
@@ -132,8 +445,9 @@ const QuickCheck = () => {
     }
     
     const wordFiles = files.filter(file => {
+      const isWordFile = file.name.toLowerCase().endsWith('.doc') || file.name.toLowerCase().endsWith('.docx')
       const isLt100M = file.size / 1024 / 1024 < 100
-      return isLt100M
+      return isWordFile && isLt100M
     })
     
     if (wordFiles.length === 0) {
@@ -143,12 +457,29 @@ const QuickCheck = () => {
     
     // 批量查重：使用批量API，让文件之间互相比较
     if (activeTab === 'check') {
+      // 清理之前的单个文件状态，确保批量查重结果不被单个文件结果干扰
+      setCheckResult(null)
+      clearSingleResult()
+
+      // 发起新请求时清除缓存标记
+      setIsCacheResult(false)
+      setResultTimestamp(null)
+
       setIsBatchProcessing(true)
       setBatchUploadCount(wordFiles.length)
       setBatchResults(new Map())
       setBatchCompletedCount(0)
       setCurrentBatchFile('正在批量查重...')
-      
+
+      // 保存初始状态
+      saveBatchState({
+        isBatchProcessing: true,
+        batchUploadCount: wordFiles.length,
+        batchCompletedCount: 0,
+        currentBatchFile: '正在批量查重...',
+        batchResults: {}
+      }, false)
+
       try {
         const formData = new FormData()
         wordFiles.forEach(file => {
@@ -173,32 +504,107 @@ const QuickCheck = () => {
         })
         
         console.log('批量查重响应:', response.data)
-        
+
         // 处理批量查重结果
-        const results = response.data
-        if (!results || typeof results !== 'object') {
+        const responseData = response.data
+        if (!responseData || typeof responseData !== 'object') {
           throw new Error('返回结果格式错误')
         }
-        
+
+        console.log('responseData结构:', {
+          hasResults: !!responseData.results,
+          resultsKeys: responseData.results ? Object.keys(responseData.results) : null,
+          resultsType: typeof responseData.results,
+          failedFiles: responseData.failed_files?.length || 0
+        })
+
+        // 检查是否有失败的文件
+        if (responseData.failed_files && responseData.failed_files.length > 0) {
+          const failedCount = responseData.failed_files.length
+          const successfulCount = responseData.summary?.successful_files || 0
+          message.warning(`${successfulCount}个文件处理成功，${failedCount}个文件处理失败`)
+
+          // 显示失败文件详情
+          console.warn('处理失败的文件:', responseData.failed_files)
+          responseData.failed_files.forEach(failed => {
+            console.warn(`文件: ${failed.filename}, 原因: ${failed.reason}`)
+          })
+        }
+
+        const results = responseData.results || responseData
+        console.log('results对象:', results)
         const newResults = new Map()
         Object.keys(results).forEach(filename => {
+          console.log(`处理文件: ${filename}`, results[filename])
           newResults.set(filename, results[filename])
         })
+        console.log('newResults Map大小:', newResults.size)
         
         setBatchResults(newResults)
         setBatchCompletedCount(wordFiles.length)
         setCurrentBatchFile('批量查重完成')
+        setIsBatchProcessing(false)  // 确保处理状态为false
+        setIsCacheResult(false)  // 标记为最新结果
+        setResultTimestamp(Date.now())  // 设置结果时间戳
+
+        console.log('批量查重完成 - 设置状态:', {
+          batchResultsSize: newResults.size,
+          batchCompletedCount: wordFiles.length,
+          batchUploadCount: wordFiles.length,
+          isBatchProcessing: false,
+          isCacheResult: false,
+          uploadMode: 'batch',
+          activeTab: 'check'
+        })
+
+        // 确认状态设置生效
+        setTimeout(() => {
+          console.log('状态设置后确认:', {
+            currentBatchResultsSize: batchResults.size,
+            currentBatchCompletedCount: batchCompletedCount,
+            currentBatchUploadCount: batchUploadCount,
+            currentIsBatchProcessing: isBatchProcessing,
+            currentUploadMode: uploadMode,
+            currentActiveTab: activeTab
+          })
+        }, 100)
+
+        // 保存完成状态
+        const resultsObj = {}
+        newResults.forEach((value, key) => {
+          resultsObj[key] = value
+        })
+        saveBatchState({
+          isBatchProcessing: false,
+          batchUploadCount: wordFiles.length,
+          batchCompletedCount: wordFiles.length,
+          currentBatchFile: '批量查重完成',
+          batchResults: resultsObj
+        })
+
+        // 延迟清理进度显示状态，让用户看到完成状态
+        setTimeout(() => {
+          console.log('清理进度状态')
+          setBatchUploadCount(0)
+          setBatchCompletedCount(0)
+          setCurrentBatchFile(null)
+        }, 2000)
+
       } catch (error) {
         console.error('批量查重失败:', error)
         setCurrentBatchFile(null)
-        const errorMsg = error.response?.data?.detail || error.message || '请稍后重试'
+        const errorMsg = getErrorMessage(error, '请稍后重试')
         console.error('错误详情:', errorMsg)
         message.error(`批量查重失败：${errorMsg}`)
-        // 重置状态
+        // 重置状态并清理本地存储
         setBatchUploadCount(0)
         setBatchResults(new Map())
         setBatchCompletedCount(0)
+        setIsBatchProcessing(false)
+        clearBatchState()
       } finally {
+        // finally块中不再重复设置状态，因为已经在try/catch中处理了
+        // 这里只确保isBatchProcessing为false
         setIsBatchProcessing(false)
       }
     } else {
@@ -206,6 +612,16 @@ const QuickCheck = () => {
       setBatchUploadCount(wordFiles.length)
       setBatchResults(new Map())
       setBatchCompletedCount(0)
+      setIsBatchProcessing(true)
+
+      // 保存初始状态
+      saveBatchState({
+        isBatchProcessing: true,
+        batchUploadCount: wordFiles.length,
+        batchCompletedCount: 0,
+        currentBatchFile: '正在批量评分...',
+        batchResults: {}
+      })
       
       // 限制并发数量，避免同时发送太多请求导致超时
       const CONCURRENT_LIMIT = 2 // 同时最多处理2个文件
@@ -256,6 +672,27 @@ const QuickCheck = () => {
           await processBatch()
         } else {
           setCurrentBatchFile('所有文件处理完成')
+          setIsBatchProcessing(false)
+
+          // 保存完成状态
+          const finalResults = {}
+          batchResults.forEach((value, key) => {
+            finalResults[key] = value
+          })
+          saveBatchState({
+            isBatchProcessing: false,
+            batchUploadCount: wordFiles.length,
+            batchCompletedCount: wordFiles.length,
+            currentBatchFile: '所有文件处理完成',
+            batchResults: finalResults
+          })
+
+          // 延迟清理进度显示状态，让用户看到完成状态
+          setTimeout(() => {
+            setBatchUploadCount(0)
+            setBatchCompletedCount(0)
+            setCurrentBatchFile(null)
+          }, 2000)
         }
       }
       
@@ -288,7 +725,7 @@ const QuickCheck = () => {
       message.success('导出成功！')
     } catch (error) {
       console.error('导出失败:', error)
-      message.error('导出失败：' + (error.response?.data?.detail || error.message))
+      message.error('导出失败：' + getErrorMessage(error))
     }
   }
 
@@ -342,6 +779,25 @@ const QuickCheck = () => {
                 type="info"
                 showIcon
                 style={{ marginBottom: 16 }}
+                action={
+                  (checkResult || batchResults.size > 0) && (
+                    <Button
+                      size="small"
+                      onClick={() => {
+                        setCheckResult(null)
+                        setBatchResults(new Map())
+                        setBatchUploadCount(0)
+                        setBatchCompletedCount(0)
+                        setCurrentBatchFile(null)
+                        clearBatchState()
+                        clearSingleResult()
+                        message.success('已清除保存的结果')
+                      }}
+                    >
+                      清除结果
+                    </Button>
+                  )
+                }
               />
               
               <div style={{ marginBottom: 20 }}>
@@ -358,11 +814,31 @@ const QuickCheck = () => {
                   >
                     文件夹批量上传
                   </Button>
+                  {uploadMode === 'single' && (
+                    <>
+                      <span style={{ marginLeft: 8 }}>对比范围：</span>
+                      <Select
+                        value={maxDocs}
+                        placeholder="全部历史文档"
+                        style={{ width: 160 }}
+                        onChange={(v) => setMaxDocs(v ?? '')}
+                        options={[
+                          { value: '', label: '全部' },
+                          { value: 50, label: '最近50条' },
+                          { value: 100, label: '最近100条' },
+                          { value: 200, label: '最近200条' },
+                          { value: 500, label: '最近500条' },
+                          { value: 1000, label: '最近1000条' },
+                        ]}
+                      />
+                    </>
+                  )}
                 </Space>
               </div>
               
               <Upload
                 name="file"
+                accept=".doc,.docx"
                 fileList={fileList}
                 beforeUpload={(file) => {
                   if (uploadMode === 'single') {
@@ -417,7 +893,7 @@ const QuickCheck = () => {
                   {uploadMode === 'single' ? '点击或拖拽文件到此区域进行查重' : '点击或拖拽文件夹到此区域进行批量查重'}
                 </p>
                 <p className="ant-upload-hint">
-                  支持上传任意格式文件，单个文件大小不超过 100MB
+                  只支持上传.doc和.docx格式的Word文档，单个文件大小不超过 100MB
                 </p>
               </Upload>
               
@@ -427,7 +903,18 @@ const QuickCheck = () => {
                   <Progress percent={uploadProgress} status="active" />
                 </div>
               )}
-              
+
+              {streamProgress && (
+                <div style={{ marginTop: 10 }}>
+                  <Text type="secondary">查重进度: {streamProgress.message}</Text>
+                  <Progress
+                    percent={streamProgress.progress}
+                    status={streamProgress.status}
+                    style={{ marginTop: 5 }}
+                  />
+                </div>
+              )}
+
               {batchUploadCount > 0 && (
                 <div style={{ marginTop: 20 }}>
                   <Space direction="vertical" style={{ width: '100%' }}>
@@ -453,11 +940,35 @@ const QuickCheck = () => {
                   </Space>
                 </div>
               )}
-              
+
               {/* 单个文件查重结果 */}
               {checkResult && uploadMode === 'single' && (
                 <div style={{ marginTop: 20 }}>
-                  <Card title="查重结果" extra={<Tag color="blue">共检查 {checkResult.total_docs_checked} 个文档</Tag>}>
+                  <Card
+                    title={
+                      <Space>
+                        查重结果
+                        <Tag color="green">最新结果</Tag>
+                      </Space>
+                    }
+                    extra={
+                      <Space>
+                        <Tag color="blue">共检查 {checkResult.total_docs_checked} 个文档</Tag>
+                        <Button
+                          size="small"
+                          type="link"
+                          onClick={() => {
+                            // 清空前端显示结果，不影响数据库
+                            setCheckResult(null)
+                            clearSingleResult()
+                            message.success('已清空显示结果')
+                          }}
+                        >
+                          清空结果
+                        </Button>
+                      </Space>
+                    }
+                  >
                     <Table
                       columns={similarityColumns}
                       dataSource={checkResult.results || []}
@@ -496,12 +1007,103 @@ const QuickCheck = () => {
                 </div>
               )}
 
+              {/* 缓存结果提示 */}
+              {isCacheResult && batchResults.size > 0 && (
+                <Alert
+                  message="显示的是缓存结果"
+                  description="这可能是之前查重的结果。如果需要获取最新结果，请重新上传文件进行查重。"
+                  type="warning"
+                  showIcon
+                  style={{ marginBottom: 16 }}
+                />
+              )}
+
               {/* 批量查重结果 */}
-              {uploadMode === 'batch' && batchResults.size > 0 && batchCompletedCount >= batchUploadCount && (
+              {(() => {
+                // 检查是否应该显示批量结果
+                const isCheckTab = activeTab === 'check'
+                const hasResults = batchResults.size > 0
+                const isCompleted = batchCompletedCount >= batchUploadCount || (!isBatchProcessing && batchResults.size > 0)
+
+                const shouldShow = isCheckTab && hasResults && isCompleted
+
+                console.log('批量结果显示条件:', {
+                  activeTab,
+                  isCheckTab,
+                  uploadMode,
+                  batchResultsSize: batchResults.size,
+                  batchCompletedCount,
+                  batchUploadCount,
+                  isBatchProcessing,
+                  isCompleted,
+                  shouldShow,
+                  batchResultsKeys: Array.from(batchResults.keys())
+                })
+
+                // 如果有批量结果但条件不满足，强制显示用于调试
+                if (isCheckTab && hasResults && !shouldShow) {
+                  console.warn('批量结果存在但条件不满足，强制显示:', {
+                    batchCompletedCount,
+                    batchUploadCount,
+                    isBatchProcessing
+                  })
+                  return true
+                }
+
+                return shouldShow
+              })() && (
                 <div style={{ marginTop: 20 }}>
-                  <Card 
-                    title="批量查重结果" 
-                    extra={<Tag color="blue">共处理 {batchResults.size} 个文件</Tag>}
+                  <Card
+                    title={
+                      <Space>
+                        批量查重结果
+                        <Tag color={isCacheResult ? "orange" : "green"}>
+                          {isCacheResult ? "缓存结果" : "最新结果"}
+                        </Tag>
+                      </Space>
+                    }
+                    extra={
+                      <Space>
+                        <Tag color="blue">共处理 {batchResults.size} 个文件</Tag>
+                        {resultTimestamp && (
+                          <Text type="secondary" style={{ fontSize: '12px' }}>
+                            {new Date(resultTimestamp).toLocaleString()}
+                          </Text>
+                        )}
+                        {isCacheResult && (
+                          <Button
+                            size="small"
+                            type="primary"
+                            onClick={() => {
+                              // 重新发起查重请求
+                              setIsCacheResult(false)
+                              setResultTimestamp(null)
+                              // 这里可以触发重新查重逻辑
+                              message.info('请重新上传文件进行查重')
+                            }}
+                          >
+                            重新查重
+                          </Button>
+                        )}
+                        <Button
+                          size="small"
+                          type="link"
+                          onClick={() => {
+                            // 清空前端显示结果，不影响数据库
+                            setBatchResults(new Map())
+                            setBatchUploadCount(0)
+                            setBatchCompletedCount(0)
+                            setCurrentBatchFile(null)
+                            setIsCacheResult(false)
+                            setResultTimestamp(null)
+                            clearBatchState()
+                            message.success('已清空显示结果')
+                          }}
+                        >
+                          清空结果
+                        </Button>
+                      </Space>
+                    }
                   >
                     <Collapse>
                       {Array.from(batchResults.entries()).map(([filename, result]) => {
@@ -572,6 +1174,113 @@ const QuickCheck = () => {
               )}
             </Card>
           </TabPane>
+
+          <TabPane tab={<><DatabaseOutlined /> 历史文档库</>} key="history">
+            <Card title="历史文档库" bordered={false}>
+              <Alert
+                message="提示"
+                description="上传文档到历史库后，单文件查重将与此库进行比对。支持单个文件或文件夹批量上传，相似度超过阈值将拒绝上传。"
+                type="info"
+                showIcon
+                style={{ marginBottom: 16 }}
+              />
+              <Space direction="vertical" style={{ width: '100%' }} size="middle">
+                <Space wrap>
+                  <span>重复判定阈值：</span>
+                  <Select
+                    value={duplicateThreshold}
+                    style={{ width: 120 }}
+                    onChange={setDuplicateThreshold}
+                    options={[
+                      { value: 0.90, label: '90%' },
+                      { value: 0.95, label: '95%' },
+                      { value: 0.98, label: '98%' },
+                      { value: 0.99, label: '99%' },
+                    ]}
+                  />
+                  <span style={{ color: '#888' }}>相似度超过此值视为重复，拒绝上传</span>
+                </Space>
+                <Space>
+                  <Button
+                    type={historyUploadMode === 'single' ? 'primary' : 'default'}
+                    onClick={() => setHistoryUploadMode('single')}
+                  >
+                    单个文件上传
+                  </Button>
+                  <Button
+                    type={historyUploadMode === 'batch' ? 'primary' : 'default'}
+                    onClick={() => setHistoryUploadMode('batch')}
+                  >
+                    文件夹批量上传
+                  </Button>
+                </Space>
+                <Upload
+                  accept=".doc,.docx"
+                  showUploadList={false}
+                  directory={historyUploadMode === 'batch'}
+                  beforeUpload={(file) => {
+                    if (historyUploadMode === 'single') {
+                      handleUploadToHistory(file)
+                    }
+                    return false
+                  }}
+                  onChange={(info) => {
+                    if (historyUploadMode === 'batch' && info.fileList.length > 0 && !historyUploading) {
+                      const files = info.fileList.map(i => i.originFileObj).filter(Boolean)
+                      if (files.length > 0) {
+                        handleBatchUploadToHistory(files)
+                      }
+                    }
+                  }}
+                  disabled={historyUploading}
+                >
+                  <Button icon={<UploadOutlined />} loading={historyUploading}>
+                    {historyUploadMode === 'single' ? '上传文档到历史库' : '拖拽文件夹到此处批量上传'}
+                  </Button>
+                </Upload>
+                <Table
+                  loading={historyLoading}
+                  dataSource={historyDocs}
+                  rowKey="id"
+                  columns={[
+                    { title: 'ID', dataIndex: 'id', width: 80 },
+                    { title: '文件名', dataIndex: 'filename', ellipsis: true },
+                    {
+                      title: '大小',
+                      dataIndex: 'file_size',
+                      width: 100,
+                      render: (v) => {
+                      if (!v) return '-'
+                      if (v >= 1024 * 1024) return `${(v / 1024 / 1024).toFixed(1)} MB`
+                      return `${(v / 1024).toFixed(1)} KB`
+                    },
+                    },
+                    {
+                      title: '上传时间',
+                      dataIndex: 'created_at',
+                      width: 180,
+                      render: (v) => v ? new Date(v).toLocaleString() : '-',
+                    },
+                    {
+                      title: '操作',
+                      width: 100,
+                      render: (_, record) => (
+                        <Popconfirm
+                          title="确定删除此文档？"
+                          onConfirm={() => handleDeleteHistoryDoc(record.id)}
+                        >
+                          <Button type="link" danger size="small" icon={<DeleteOutlined />}>
+                            删除
+                          </Button>
+                        </Popconfirm>
+                      ),
+                    },
+                  ]}
+                  pagination={{ pageSize: 10 }}
+                />
+              </Space>
+            </Card>
+          </TabPane>
           
           <TabPane tab={<><StarOutlined /> 文档评分</>} key="score">
             <Card title="文档评分" bordered={false}>
@@ -602,6 +1311,7 @@ const QuickCheck = () => {
               
               <Upload
                 name="file"
+                accept=".doc,.docx"
                 fileList={fileList}
                 beforeUpload={(file) => {
                   if (uploadMode === 'single') {
@@ -656,7 +1366,7 @@ const QuickCheck = () => {
                   {uploadMode === 'single' ? '点击或拖拽文件到此区域进行评分' : '点击或拖拽文件夹到此区域进行批量评分'}
                 </p>
                 <p className="ant-upload-hint">
-                  支持上传任意格式文件，单个文件大小不超过 100MB
+                  只支持上传.doc和.docx格式的Word文档，单个文件大小不超过 100MB
                 </p>
               </Upload>
               
@@ -669,16 +1379,29 @@ const QuickCheck = () => {
               
               {scoreResult && uploadMode === 'single' && (
                 <div style={{ marginTop: 20 }}>
-                  <Card 
-                    title="评分结果" 
+                  <Card
+                    title="评分结果"
                     extra={
-                      <Button 
-                        type="primary" 
-                        icon={<DownloadOutlined />}
-                        onClick={handleExportScore}
-                      >
-                        导出Word文档
-                      </Button>
+                      <Space>
+                        <Button
+                          type="primary"
+                          icon={<DownloadOutlined />}
+                          onClick={handleExportScore}
+                        >
+                          导出Word文档
+                        </Button>
+                        <Button
+                          size="small"
+                          onClick={() => {
+                            // 清空前端显示结果，不影响数据库
+                            setScoreResult(null)
+                            clearSingleResult()
+                            message.success('已清空显示结果')
+                          }}
+                        >
+                          清空结果
+                        </Button>
+                      </Space>
                     }
                   >
                     <Space direction="vertical" style={{ width: '100%' }}>

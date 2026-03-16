@@ -14,7 +14,6 @@ from app.models.assignment import Assignment
 from app.models.submission import Submission
 from app.models.grading import GradingResult
 from app.utils.logger import get_logger
-# 已删除 ClassStudent, AssignmentClass 相关导入
 
 router = APIRouter(prefix="/api/analytics", tags=["analytics"])
 logger = get_logger("analytics")
@@ -33,10 +32,9 @@ async def get_assignment_summary(
             detail="Assignment not found"
         )
     
-    # 已删除班级功能，total_students 设为0
     total_students = 0
     
-    # Get submission stats - 使用预加载和数据库聚合优化性能
+    # Get submission stats
     from app.models.submission import SubmissionStatus
     
     # 预加载grading_result关系，避免N+1查询
@@ -62,8 +60,7 @@ async def get_assignment_summary(
     
     # Get average score
     grading_results = db.query(GradingResult).join(Submission).filter(
-        Submission.assignment_id == assignment_id,
-        GradingResult.is_published == True
+        Submission.assignment_id == assignment_id
     ).all()
     
     avg_score = sum([gr.total_score for gr in grading_results]) / len(grading_results) if grading_results else 0
@@ -85,8 +82,7 @@ async def get_grade_distribution(
 ):
     """Get grade distribution"""
     grading_results = db.query(GradingResult).join(Submission).filter(
-        Submission.assignment_id == assignment_id,
-        GradingResult.is_published == True
+        Submission.assignment_id == assignment_id
     ).all()
     
     # Create distribution bins
@@ -135,8 +131,8 @@ async def export_grades(
     data = []
     for submission in submissions:
         row = {
-            '学号': '',  # 已移除学生关系
-            '姓名': '学生',  # 已移除学生关系
+            '学号': '',
+            '姓名': '学生',
             '状态': submission.status.value,
                 '提交时间': submission.versions[-1].submitted_at.strftime('%Y-%m-%d %H:%M:%S') if submission.versions and len(submission.versions) > 0 else '',
         }
@@ -262,30 +258,16 @@ async def export_grades(
                     row.update(scores)
 
                 except (json.JSONDecodeError, TypeError) as e:
-                    logger.warning(f"解析动态评分失败，使用传统字段: {e}")
-                    # 回退到传统字段
-                    row.update({
-                        '专业术语': gr.score_terminology,
-                        '发展历史': gr.score_history,
-                        '理论介绍': gr.score_theory,
-                        '应用案例': gr.score_application,
-                        '未来趋势': gr.score_trends,
-                        '参考文献': gr.score_references,
-                    })
+                    logger.warning(f"解析动态评分失败: {e}")
+                    # 解析失败时，不添加评分列（保持为空）
+                    pass
             else:
-                # 使用传统固定字段
-                row.update({
-                    '专业术语': gr.score_terminology,
-                    '发展历史': gr.score_history,
-                    '理论介绍': gr.score_theory,
-                    '应用案例': gr.score_application,
-                    '未来趋势': gr.score_trends,
-                    '参考文献': gr.score_references,
-                })
+                # 如果没有 manual_scores_json，不添加评分列（保持为空）
+                pass
 
             row.update({
                 '总分': gr.total_score,
-                '批改时间': gr.published_at.strftime('%Y-%m-%d %H:%M:%S') if gr.published_at else '',
+                '批改时间': gr.created_at.strftime('%Y-%m-%d %H:%M:%S') if gr.created_at else '',
             })
         else:
             row.update({
@@ -316,9 +298,6 @@ async def export_grades(
             'Content-Disposition': f'attachment; filename="grades_{assignment_id}_{dt.now().strftime("%Y%m%d")}.csv"'
         }
     )
-
-
-# 已删除班级性能统计路由
 
 
 @router.post("/export/deduction-table")
@@ -737,15 +716,16 @@ async def export_all_reports(
                     for section_type, score_data in manual_scores.items():
                         if isinstance(score_data, dict):
                             score = score_data.get('score', 0)
+                            teacher_comment = score_data.get('comment', '')
+
+                            # 获取max_score（优先从score_data获取，如果没有则从规则获取）
                             max_score = score_data.get('max_score')
-                            
-                            # 如果没有max_score，尝试从规则获取
                             if max_score is None or max_score == '':
                                 try:
                                     from app.models.grading import GradingRule
                                     # 先尝试精确匹配course_name，如果找不到则查找通用规则（course_name为None）
                                     rule = None
-                                    
+
                                     if batch_result.course_name:
                                         # 先尝试匹配特定课程的规则
                                         rule = db.query(GradingRule).filter(
@@ -753,7 +733,7 @@ async def export_all_reports(
                                             GradingRule.course_name == batch_result.course_name,
                                             GradingRule.is_active == True
                                         ).first()
-                                    
+
                                     # 如果找不到特定课程的规则，查找通用规则（course_name为None）
                                     if not rule:
                                         rule = db.query(GradingRule).filter(
@@ -761,14 +741,14 @@ async def export_all_reports(
                                             GradingRule.course_name.is_(None),
                                             GradingRule.is_active == True
                                         ).first()
-                                    
+
                                     # 如果还是找不到，尝试不限制course_name（兼容性处理）
                                     if not rule:
                                         rule = db.query(GradingRule).filter(
                                             GradingRule.section_type == section_type,
                                             GradingRule.is_active == True
                                         ).first()
-                                    
+
                                     if not rule:
                                         logger.warning(f"无法找到章节 '{section_type}' 的评分规则，使用默认满分10分")
                                         max_score = 10.0  # 获取失败时使用默认值10分
@@ -780,32 +760,28 @@ async def export_all_reports(
                                 except Exception as e:
                                     logger.warning(f"获取章节 '{section_type}' 的满分失败: {str(e)}，使用默认满分10分")
                                     max_score = 10.0  # 获取失败时使用默认值10分
-                            
-                            comment = score_data.get('comment', '')
 
-                            # 验证和修正score值：如果score > max_score，说明score和deduction可能被交换了
+                            # 验证和修正score值：确保数据正确性
                             try:
                                 score_float = float(score) if score is not None else 0.0
                                 max_score_float = float(max_score) if max_score is not None else 10.0
-                                
-                                # 如果score大于max_score，说明score字段可能存储的是扣分值，需要修正
-                                if score_float > max_score_float:
-                                    # score和deduction被交换了，修正它们
-                                    deduction_value = score_float
-                                    score_float = max_score_float - deduction_value
-                                    score = score_float
-                                
-                                # 确保score在合理范围内
+
+                                # 确保score在合理范围内（0到max_score之间）
                                 score = max(0, min(score_float, max_score_float))
                                 max_score = max_score_float
                             except (ValueError, TypeError):
-                                # 如果转换失败，使用原始值
-                                pass
+                                # 如果转换失败，使用默认值
+                                score = 0.0
+                                max_score = 10.0
 
                             # 获取对应的AI分析数据（如果存在）
                             ai_section = ai_sections.get(section_type, {})
-                            reason = ai_section.get('reason', '') if ai_section else ''
-                            suggestion = ai_section.get('suggestion', '') if ai_section else ''
+                            ai_reason = ai_section.get('reason', '') if ai_section else ''
+                            ai_suggestion = ai_section.get('suggestion', '') if ai_section else ''
+
+                            # 教师评语优先，AI评语作为补充
+                            reason = teacher_comment or ai_reason
+                            suggestion = ai_suggestion  # AI建议可以保留
 
                             # 计算扣分：扣分 = 满分 - 得分
                             deduction = max_score - score
@@ -815,7 +791,10 @@ async def export_all_reports(
                                 'max_score': max_score,
                                 'deduction': deduction,
                                 'reason': reason,
-                                'suggestion': suggestion
+                                'suggestion': suggestion,
+                                'comment': teacher_comment,  # 保存原始教师评语
+                                'ai_reason': ai_reason,      # 保存AI评语以备后用
+                                'ai_suggestion': ai_suggestion
                             }
                 except (json.JSONDecodeError, TypeError):
                     # 如果解析失败，回退到AI分析结果
@@ -831,12 +810,12 @@ async def export_all_reports(
                             from app.models.grading import GradingRule
                             # 优先从section_data获取，如果没有则从规则获取
                             max_score = section_data.get('max_score')
-                            
+
                             # 如果section_data中没有max_score，必须从规则中获取
                             if max_score is None or max_score == '':
                                 # 先尝试精确匹配course_name，如果找不到则查找通用规则（course_name为None）
                                 rule = None
-                                
+
                                 if batch_result.course_name:
                                     # 先尝试匹配特定课程的规则
                                     rule = db.query(GradingRule).filter(
@@ -844,7 +823,7 @@ async def export_all_reports(
                                         GradingRule.course_name == batch_result.course_name,
                                         GradingRule.is_active == True
                                     ).first()
-                                
+
                                 # 如果找不到特定课程的规则，查找通用规则（course_name为None）
                                 if not rule:
                                     rule = db.query(GradingRule).filter(
@@ -852,14 +831,14 @@ async def export_all_reports(
                                         GradingRule.course_name.is_(None),
                                         GradingRule.is_active == True
                                     ).first()
-                                
+
                                 # 如果还是找不到，尝试不限制course_name（兼容性处理）
                                 if not rule:
                                     rule = db.query(GradingRule).filter(
                                         GradingRule.section_type == section_type,
                                         GradingRule.is_active == True
                                     ).first()
-                                
+
                                 if not rule:
                                     logger.warning(f"无法找到章节 '{section_type}' 的评分规则，使用默认满分10分")
                                     max_score = 10.0  # 获取失败时使用默认值10分
@@ -872,40 +851,47 @@ async def export_all_reports(
                             logger.warning(f"获取章节 '{section_type}' 的满分失败: {str(e)}，使用默认满分10分")
                             max_score = 10.0  # 获取失败时使用默认值10分
 
-                        # 正确处理得分和扣分：score是实际得分，score_deduction是扣分数量
-                        score = section_data.get('score')
-                        score_deduction = section_data.get('score_deduction', 0)
-                        
-                        # 如果score字段存在且有效，直接使用
-                        # 如果score字段不存在或无效，但有score_deduction，则计算实际得分
-                        if score is None or score == '':
-                            # 没有score字段，尝试从score_deduction计算
-                            if score_deduction and score_deduction > 0:
-                                score = max_score - score_deduction
-                            else:
-                                score = 0
+                        # 明确区分AI分析结果中的字段含义
+                        # score_deduction: AI计算的扣分数量
+                        # score: 如果存在，可能是AI给出的直接得分
+                        ai_score_deduction = section_data.get('score_deduction', 0)
+                        ai_direct_score = section_data.get('score')
+
+                        # 优先使用直接得分，如果没有则从扣分计算得分
+                        if ai_direct_score is not None and ai_direct_score != '':
+                            # 如果AI提供了直接得分，使用它
+                            try:
+                                score = float(ai_direct_score)
+                                # 验证得分的合理性：不能超过满分，也不能为负数
+                                if score > max_score:
+                                    logger.warning(f"AI得分 {score} 超过满分 {max_score}，使用满分")
+                                    score = max_score
+                                elif score < 0:
+                                    logger.warning(f"AI得分 {score} 为负数，使用0分")
+                                    score = 0.0
+                                deduction = max_score - score
+                            except (ValueError, TypeError):
+                                logger.warning(f"AI得分格式无效，使用扣分计算")
+                                score = max(0, max_score - ai_score_deduction)
+                                deduction = min(ai_score_deduction, max_score)
                         else:
-                            # score字段存在，直接使用（即使为0也是实际得分）
-                            pass
-                        
-                        # 确保score和max_score是数值类型
-                        try:
-                            score = float(score) if score is not None else 0.0
-                            max_score = float(max_score) if max_score is not None else None
-                            
-                            if max_score is None:
-                                logger.warning(f"章节 '{section_type}' 的满分无效，使用默认满分10分")
-                                max_score = 10.0  # 获取失败时使用默认值10分
-                        except (ValueError, TypeError) as e:
-                            logger.warning(f"章节 '{section_type}' 的分数数据无效: {str(e)}，使用默认满分10分")
-                            score = 0.0
-                            max_score = 10.0  # 获取失败时使用默认值10分
+                            # 使用扣分计算得分：得分 = 满分 - 扣分
+                            try:
+                                ai_score_deduction = float(ai_score_deduction) if ai_score_deduction else 0.0
+                                score = max(0, max_score - ai_score_deduction)
+                                deduction = min(ai_score_deduction, max_score)
+                            except (ValueError, TypeError):
+                                logger.warning(f"AI扣分数据无效，使用默认值")
+                                score = 0.0
+                                deduction = max_score
+
+                        # 确保数据一致性：得分 + 扣分 = 满分
+                        if abs(score + deduction - max_score) > 0.01:
+                            # 如果不一致，以得分优先重新计算扣分
+                            deduction = max_score - score
 
                         reason = section_data.get('reason', '')
                         suggestion = section_data.get('suggestion', '')
-
-                        # 计算扣分：扣分 = 满分 - 得分
-                        deduction = max_score - score
 
                         detailed_scores[section_type] = {
                             'score': score,

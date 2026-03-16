@@ -8,6 +8,8 @@ from app.database import get_db
 from app.models.submission import Submission, SubmissionVersion
 from app.core.similarity.service import SimilarityService
 import json
+from concurrent.futures import ThreadPoolExecutor
+import asyncio
 
 router = APIRouter(prefix="/api/similarity", tags=["similarity"])
 
@@ -110,12 +112,12 @@ async def auto_check_similarity(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Submission not found"
         )
-    
+
     if not submission.versions:
         return {"message": "No versions to check", "status": "skipped"}
-    
+
     latest_version = submission.versions[-1]
-    
+
     # Run similarity check in background if background_tasks is available
     if background_tasks:
         async def run_similarity_check():
@@ -136,7 +138,7 @@ async def auto_check_similarity(
                     background_db.commit()
             finally:
                 background_db.close()
-        
+
         background_tasks.add_task(run_similarity_check)
         return {"message": "Similarity check started in background", "status": "started"}
     else:
@@ -149,6 +151,107 @@ async def auto_check_similarity(
         latest_version.similarity_check_json = json.dumps(result, ensure_ascii=False)
         db.commit()
         return result
+
+
+@router.get("/submissions/{submission_id}/auto-check/stream")
+async def auto_check_similarity_stream(
+    submission_id: int,
+    check_scope: str = "assignment",
+    db: Session = Depends(get_db)
+):
+    """
+    Stream auto similarity check progress for a submission
+    """
+    from sse_starlette.sse import EventSourceResponse
+    import asyncio
+
+    submission = db.query(Submission).filter(Submission.id == submission_id).first()
+    if not submission:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Submission not found"
+        )
+
+    if not submission.versions:
+        return EventSourceResponse(
+            [{"event": "complete", "data": json.dumps({"message": "No versions to check", "status": "skipped"})}]
+        )
+
+    latest_version = submission.versions[-1]
+
+    async def progress_generator():
+        """Generate progress events"""
+        progress_data = {"progress": 0, "message": "开始自动查重...", "status": "running"}
+
+        def progress_callback(progress: int, message: str):
+            nonlocal progress_data
+            progress_data["progress"] = progress
+            progress_data["message"] = message
+
+        try:
+            # Start similarity check in background thread
+            def run_similarity_check():
+                try:
+                    similarity_service = SimilarityService(db)
+                    similarity_service.progress_callback = progress_callback
+                    result = similarity_service.check_submission_similarity(
+                        latest_version.id,
+                        check_scope=check_scope
+                    )
+
+                    # Save result to database
+                    latest_version.similarity_check_json = json.dumps(result, ensure_ascii=False)
+                    db.commit()
+
+                    # Send completion event
+                    progress_data["progress"] = 100
+                    progress_data["message"] = "自动查重完成"
+                    progress_data["status"] = "completed"
+                    progress_data["result"] = result
+
+                except Exception as e:
+                    progress_data["status"] = "error"
+                    progress_data["message"] = str(e)
+                    logger.error(f"Auto similarity check failed for submission {submission_id}: {e}", exc_info=True)
+
+            # Run in thread pool to avoid blocking
+            import concurrent.futures
+            with concurrent.futures.ThreadPoolExecutor() as executor:
+                future = executor.submit(run_similarity_check)
+
+                # Stream progress updates
+                while not future.done() or progress_data["progress"] < 100:
+                    if progress_data["progress"] > 0:  # Only send if we have updates
+                        yield {
+                            "event": "progress",
+                            "data": json.dumps(progress_data, ensure_ascii=False)
+                        }
+                    await asyncio.sleep(0.5)  # Check every 500ms
+
+                # Send final result
+                if future.exception():
+                    progress_data["status"] = "error"
+                    progress_data["message"] = str(future.exception())
+                else:
+                    progress_data["status"] = "completed"
+
+                yield {
+                    "event": "complete",
+                    "data": json.dumps(progress_data, ensure_ascii=False)
+                }
+
+        except Exception as e:
+            error_data = {
+                "progress": 0,
+                "message": str(e),
+                "status": "error"
+            }
+            yield {
+                "event": "error",
+                "data": json.dumps(error_data, ensure_ascii=False)
+            }
+
+    return EventSourceResponse(progress_generator())
 
 
 @router.post("/batch-results/{batch_result_id}/check")
@@ -203,6 +306,116 @@ async def check_batch_result_similarity(
     db.commit()
 
     return result
+
+
+@router.get("/batch-results/{batch_result_id}/check/stream")
+async def check_batch_result_similarity_stream(
+    batch_result_id: int,
+    check_scope: str = "course",  # "course", or "all"
+    db: Session = Depends(get_db)
+):
+    """
+    Stream batch result similarity check progress
+    """
+    from sse_starlette.sse import EventSourceResponse
+    from app.models.grading import BatchGradingResult
+
+    batch_result = db.query(BatchGradingResult).filter(BatchGradingResult.id == batch_result_id).first()
+    if not batch_result:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Batch result not found"
+        )
+
+    if not batch_result.file_path:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Batch result has no file path"
+        )
+
+    async def progress_generator():
+        """Generate progress events"""
+        progress_data = {"progress": 0, "message": "开始批量结果查重...", "status": "running"}
+
+        def progress_callback(progress: int, message: str):
+            nonlocal progress_data
+            progress_data["progress"] = progress
+            progress_data["message"] = message
+
+        try:
+            # Start similarity check in background thread
+            def run_similarity_check():
+                try:
+                    similarity_service = SimilarityService(db)
+                    similarity_service.progress_callback = progress_callback
+                    result = similarity_service.check_batch_result_similarity(
+                        batch_result_id,
+                        check_scope=check_scope
+                    )
+
+                    # Save result to database
+                    metadata = {}
+                    if batch_result.metadata_json:
+                        try:
+                            metadata = json.loads(batch_result.metadata_json)
+                        except:
+                            metadata = {}
+
+                    metadata['similarity_check'] = result
+                    metadata['similarity_check_time'] = result.get('checked_at')
+                    batch_result.metadata_json = json.dumps(metadata, ensure_ascii=False)
+                    db.commit()
+
+                    # Send completion event
+                    progress_data["progress"] = 100
+                    progress_data["message"] = "批量结果查重完成"
+                    progress_data["status"] = "completed"
+                    progress_data["result"] = result
+
+                except Exception as e:
+                    progress_data["status"] = "error"
+                    progress_data["message"] = str(e)
+                    logger.error(f"Batch similarity check failed for batch result {batch_result_id}: {e}", exc_info=True)
+
+            # Run in thread pool to avoid blocking
+            with ThreadPoolExecutor() as executor:
+                future = executor.submit(run_similarity_check)
+
+                # Stream progress updates
+                last_progress = -1
+                while not future.done() or progress_data["progress"] < 100:
+                    if progress_data["progress"] != last_progress and progress_data["progress"] > 0:
+                        yield {
+                            "event": "progress",
+                            "data": json.dumps(progress_data, ensure_ascii=False)
+                        }
+                        last_progress = progress_data["progress"]
+                    await asyncio.sleep(0.2)  # Check every 200ms
+
+                # Send final result
+                if future.exception():
+                    progress_data["status"] = "error"
+                    progress_data["message"] = str(future.exception())
+                else:
+                    progress_data["status"] = "completed"
+
+                yield {
+                    "event": "complete",
+                    "data": json.dumps(progress_data, ensure_ascii=False)
+                }
+
+        except Exception as e:
+            error_data = {
+                "progress": 0,
+                "message": str(e),
+                "status": "error"
+            }
+            yield {
+                "event": "error",
+                "data": json.dumps(error_data, ensure_ascii=False)
+            }
+
+    return EventSourceResponse(progress_generator())
 
 
 @router.get("/batch-results/{batch_result_id}/result")

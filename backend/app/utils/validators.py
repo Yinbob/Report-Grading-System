@@ -9,10 +9,10 @@ logger = get_logger("validators")
 
 
 def validate_file_upload(
-    filename: str, 
+    filename: str,
     file_size: int,
     max_size: int = 10 * 1024 * 1024,  # 10MB
-    allowed_extensions: Tuple[str, ...] = ('.docx', '.doc')
+    allowed_extensions: Tuple[str, ...] = ('.docx',)
 ) -> Tuple[bool, Optional[str]]:
     """
     验证文件上传
@@ -74,7 +74,7 @@ def sanitize_filename(filename: str) -> str:
     safe_filename = re.sub(r'[<>:"/\\|?*]', '_', safe_filename)
     
     # 确保有扩展名
-    if not safe_filename.endswith(('.docx', '.doc', '.pdf')):
+    if not safe_filename.endswith(('.docx', '.pdf')):
         safe_filename += '.docx'
     
     return safe_filename

@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react'
 import { Table, Button, Modal, Form, Input, InputNumber, Switch, message, Space, Upload, Card, Descriptions, Tag, Select, Alert, Popconfirm, Tooltip } from 'antd'
 import { PlusOutlined, ExperimentOutlined, UploadOutlined, FileTextOutlined, DeleteOutlined, EditOutlined, ArrowUpOutlined, ArrowDownOutlined } from '@ant-design/icons'
-import api from '../../services/api'
+import api, { getErrorMessage } from '../../services/api'
 
 const RuleConfig = () => {
   const [rules, setRules] = useState([])
@@ -114,7 +114,7 @@ const RuleConfig = () => {
         message.warning(response.data.message)
       }
     } catch (error) {
-      message.error('测试失败：' + (error.response?.data?.detail || '未知错误'))
+      message.error('测试失败：' + getErrorMessage(error))
       setTestResult(null)  // 失败时也清空结果
     } finally {
       setTestLoading(false)
@@ -507,11 +507,7 @@ const RuleConfig = () => {
                 }
               } catch (error) {
                 console.error('提取规则失败:', error)
-                const errorMessage = error.response?.data?.detail || 
-                                   error.response?.data?.message || 
-                                   error.message || 
-                                   '未知错误'
-                message.error('提取失败：' + errorMessage)
+                message.error('提取失败：' + getErrorMessage(error))
               } finally {
                 setExtractLoading(false)
               }

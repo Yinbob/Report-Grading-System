@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react'
 import { Table, Button, Space, Tag, message, Select, Empty, Upload, Modal, Form, Progress, Card, Alert, Popconfirm, Checkbox } from 'antd'
 import { UploadOutlined, DeleteOutlined, ThunderboltOutlined } from '@ant-design/icons'
 import { useNavigate } from 'react-router-dom'
-import api from '../../services/api'
+import api, { getErrorMessage } from '../../services/api'
 import dayjs from 'dayjs'
 
 const GradingCenter = () => {
@@ -13,25 +13,188 @@ const GradingCenter = () => {
   const [batchUploading, setBatchUploading] = useState(false)
   const [batchProgress, setBatchProgress] = useState({ total: 0, completed: 0, current: '' })
   const [batchResults, setBatchResults] = useState([])
-  const [autoGrade, setAutoGrade] = useState(true) // 是否立即批改
+  const [autoGrade, setAutoGrade] = useState(false) // 是否立即批改
+  const [gradingProgress, setGradingProgress] = useState({ total: 0, completed: 0, failed: 0, current: '', taskId: null, isGrading: false }) // 批改进度
   const [selectedRowKeys, setSelectedRowKeys] = useState([])
   const [batchGrading, setBatchGrading] = useState(false)
+  const [taskCompletedShown, setTaskCompletedShown] = useState(false) // 防止重复显示完成消息
+  const completedMessageShownForTaskRef = useRef(null) // 已弹过完成消息的任务 ID，避免并发两次 completed 响应重复弹窗
   const [form] = Form.useForm()
   const navigate = useNavigate()
   const processingRef = useRef(false) // 防止重复处理
   const uploadTimeoutRef = useRef(null) // 用于延迟处理文件夹上传
+  const gradingIntervalRef = useRef(null) // 用于轮询批改进度
+  const currentBatchResultIdsRef = useRef(new Set()) // 当前列表中的 batch_result_id，用于判断任务对应记录是否已被删
 
   useEffect(() => {
-    loadBatchResults()
+    // 顺序执行API调用，避免同时请求导致超时
+    const initializePage = async () => {
+      await loadBatchResults()
+      // 短暂延迟后检查当前批改任务
+      setTimeout(() => {
+        checkCurrentGradingTask()
+      }, 500)
+    }
+
+    initializePage()
+
+    return () => {
+      // 清理定时器
+      if (gradingIntervalRef.current) {
+        clearInterval(gradingIntervalRef.current)
+      }
+    }
   }, [])
+
+  // 停止批改进度轮询并清空进度（例如用户删除了正在批改的记录）
+  const stopGradingProgress = () => {
+    if (gradingIntervalRef.current) {
+      clearInterval(gradingIntervalRef.current)
+      gradingIntervalRef.current = null
+    }
+    setGradingProgress({ total: 0, completed: 0, failed: 0, current: '', taskId: null, isGrading: false })
+  }
+
+  // 检查是否有正在进行的批改任务
+  const checkCurrentGradingTask = async () => {
+    try {
+      const response = await api.get('/grading/current-batch-task')
+      const task = response.data
+
+      if (!task) {
+        setGradingProgress({ total: 0, completed: 0, failed: 0, current: '', taskId: null, isGrading: false })
+        return
+      }
+
+      if (task && task.status === 'running') {
+        const taskIds = task.submission_ids || []
+        if (taskIds.length > 0) {
+          const stillExists = taskIds.some(id => currentBatchResultIdsRef.current.has(id))
+          if (!stillExists) {
+            return
+          }
+        }
+        completedMessageShownForTaskRef.current = null
+        if (gradingIntervalRef.current) {
+          clearInterval(gradingIntervalRef.current)
+          gradingIntervalRef.current = null
+        }
+        setGradingProgress({
+          total: task.total_count,
+          completed: task.completed_count,
+          failed: task.failed_count,
+          current: `正在批改中... (${task.completed_count}/${task.total_count})`,
+          taskId: task.id,
+          isGrading: true
+        })
+
+        gradingIntervalRef.current = setInterval(() => {
+          pollGradingProgress(task.id)
+        }, 8000)
+      } else if (task && (task.status === 'completed' || task.status === 'failed')) {
+        setGradingProgress({ total: 0, completed: 0, failed: 0, current: '', taskId: null, isGrading: false })
+        setTaskCompletedShown(false)
+      }
+    } catch (error) {
+      console.warn('检查当前批改任务失败:', error)
+      // 不影响其他功能
+    }
+  }
+
+  // 查询批改进度
+  const pollGradingProgress = async (taskId) => {
+    try {
+      const response = await api.get(`/grading/batch-task/${taskId}`)
+      const task = response.data
+
+      // 若任务正在运行，但任务对应的 batch_result 记录已被全部删除，则停止轮询并清空进度
+      const taskIds = task.submission_ids || []
+      if (task.status === 'running' && taskIds.length > 0) {
+        const stillExists = taskIds.some(id => currentBatchResultIdsRef.current.has(id))
+        if (!stillExists) {
+          if (gradingIntervalRef.current) {
+            clearInterval(gradingIntervalRef.current)
+            gradingIntervalRef.current = null
+          }
+          setGradingProgress({ total: 0, completed: 0, failed: 0, current: '', taskId: null, isGrading: false })
+          message.info('批改任务对应的记录已删除，已停止进度显示')
+          return
+        }
+      }
+
+      const newProgress = {
+        total: task.total_count,
+        completed: task.completed_count,
+        failed: task.failed_count,
+        current: `正在批改中... (${task.completed_count}/${task.total_count})`,
+        taskId: taskId,
+        isGrading: task.status === 'running'
+      }
+
+      setGradingProgress(newProgress)
+
+      // 批改进行中不再按进度刷新列表，仅轮询进度；列表在任务完成或失败时再刷新，减少请求
+      // 如果任务完成或失败，停止轮询
+      if (task.status === 'completed' || task.status === 'failed') {
+        if (gradingIntervalRef.current) {
+          clearInterval(gradingIntervalRef.current)
+          gradingIntervalRef.current = null
+        }
+        setGradingProgress(prev => ({ ...prev, isGrading: false }))
+
+        if (completedMessageShownForTaskRef.current === taskId) return
+        completedMessageShownForTaskRef.current = taskId
+
+        if (task.status === 'completed') {
+          const isReallyCompleted = task.completed_count > 0 &&
+                                   (task.completed_count === task.total_count || task.total_count === 0)
+
+          if (!isReallyCompleted) {
+            completedMessageShownForTaskRef.current = null
+            return
+          }
+          setTaskCompletedShown(true)
+          message.success(`批改完成！成功批改 ${task.completed_count} 个文件${task.failed_count > 0 ? `，失败 ${task.failed_count} 个` : ''}`)
+
+          setTimeout(() => {
+            loadBatchResults()
+            setTaskCompletedShown(false)
+          }, 1000)
+        } else if (task.status === 'failed') {
+          setTaskCompletedShown(true)
+          message.error('批改任务失败，请查看控制台了解详情')
+
+          setTimeout(() => {
+            loadBatchResults()
+            setTaskCompletedShown(false)
+          }, 1000)
+        }
+      }
+      // 任务还在进行中时，不重置完成标志
+    } catch (error) {
+      console.error('查询批改进度失败:', error)
+      // 如果查询失败，停止轮询
+      if (gradingIntervalRef.current) {
+        clearInterval(gradingIntervalRef.current)
+        gradingIntervalRef.current = null
+      }
+      setGradingProgress(prev => ({ ...prev, isGrading: false }))
+    }
+  }
 
   const loadBatchResults = async () => {
     try {
       setLoading(true)
       const results = []
 
+      console.log('开始加载批改结果...')
+      const startTime = Date.now()
+
       // 获取教师文档和批量批改结果
-      const gradingResultsResponse = await api.get('/grading/all-grading-results')
+      const gradingResultsResponse = await api.get('/grading/all-grading-results', {
+        timeout: 60000 // 60秒超时
+      })
+      console.log(`获取批改结果耗时: ${Date.now() - startTime}ms`)
       const gradingResults = Array.isArray(gradingResultsResponse.data) ? gradingResultsResponse.data : []
       results.push(...gradingResults)
 
@@ -70,8 +233,20 @@ const GradingCenter = () => {
         total: results.length
       })
       setBatchResults(results)
+      currentBatchResultIdsRef.current = new Set(
+        results.filter(r => r.batch_result_id).map(r => r.batch_result_id)
+      )
+
+      // 注意：批改任务检查已移至 checkCurrentGradingTask() 函数，避免重复检查
+
     } catch (error) {
       console.error('Failed to load grading results:', error)
+      console.error('Error details:', {
+        message: error.message,
+        code: error.code,
+        status: error.response?.status,
+        url: error.config?.url
+      })
       setBatchResults([])
     } finally {
       setLoading(false)
@@ -94,11 +269,12 @@ const GradingCenter = () => {
         message.warning('该类型的文档暂不支持删除')
         return
       }
+      stopGradingProgress()
       // 刷新列表
       loadBatchResults()
     } catch (error) {
       console.error('删除失败:', error)
-      message.error('删除失败：' + (error.response?.data?.detail || error.message || '未知错误'))
+      message.error('删除失败：' + getErrorMessage(error))
     }
   }
 
@@ -155,22 +331,41 @@ const GradingCenter = () => {
       })
       
       // 更新处理结果
-      setBatchProgress(prev => ({ 
-        ...prev, 
+      setBatchProgress(prev => ({
+        ...prev,
         completed: response.data?.success_count || 0,
-        current: autoGrade ? '批改完成' : '上传完成'
+        current: '上传完成'
       }))
 
-      if (autoGrade) {
-        message.success(`成功批改 ${response.data?.success_count || 0} 个文件`)
-        if (response.data?.error_count > 0) {
-          message.warning(`${response.data.error_count} 个文件批改失败`)
+      message.success(`成功上传 ${response.data?.success_count || 0} 个文件`)
+      if (response.data?.error_count > 0) {
+        message.warning(`${response.data.error_count} 个文件上传失败`)
+      }
+
+      // 如果设置了自动批改且有批改任务ID，开始监控批改进度
+      if (autoGrade && response.data?.batch_task_id) {
+        completedMessageShownForTaskRef.current = null
+        setTaskCompletedShown(false)
+
+        setGradingProgress({
+          total: response.data.success_count,
+          completed: 0,
+          failed: 0,
+          current: '准备开始批改...',
+          taskId: response.data.batch_task_id,
+          isGrading: true
+        })
+
+        message.info('文件上传完成，开始自动批改...', 3)
+
+        if (gradingIntervalRef.current) {
+          clearInterval(gradingIntervalRef.current)
+          gradingIntervalRef.current = null
         }
-      } else {
-        message.success(`成功上传 ${response.data?.success_count || 0} 个文件`)
-        if (response.data?.error_count > 0) {
-          message.warning(`${response.data.error_count} 个文件上传失败`)
-        }
+        gradingIntervalRef.current = setInterval(() => {
+          pollGradingProgress(response.data.batch_task_id)
+        }, 8000)
+      } else if (autoGrade) {
         message.info('文件已上传，可以使用"批量批改"功能进行批改', 5)
       }
 
@@ -178,14 +373,11 @@ const GradingCenter = () => {
       if (response.data?.results && response.data.results.length > 0) {
         const successResults = response.data.results.filter(r => r.success && r.batch_result_id)
         if (successResults.length > 0 && autoGrade) {
-          const resultText = successResults.map(r => {
-            const result = r.grading_result
-            return `${r.filename}: 总分 ${result.total_score} 分`
-          }).join('\n')
-          message.success(`批改完成！共 ${successResults.length} 个文件`, 3)
-          
+          // 批改在后台进行，这里不立即显示结果
+          message.info(`上传完成，已开始自动批改 ${successResults.length} 个文件，请等待批改完成`, 3)
+
           // 提示可以查看结果
-          message.info('批改结果已保存，可以在列表中查看和手动调整', 5)
+          message.info('批改结果将在完成后自动更新到列表中', 5)
         }
       }
 
@@ -196,7 +388,7 @@ const GradingCenter = () => {
       loadBatchResults()
     } catch (error) {
       console.error('批量上传失败:', error)
-      message.error('批量上传失败：' + (error.response?.data?.detail || error.message || '未知错误'))
+      message.error('批量上传失败：' + getErrorMessage(error))
     } finally {
       setBatchUploading(false)
       setBatchProgress({ total: 0, completed: 0, current: '' })
@@ -222,16 +414,43 @@ const GradingCenter = () => {
 
     setBatchGrading(true)
     try {
-      await api.post('/grading/batch-results/batch-grade', batchResultIds)
+      const response = await api.post('/grading/batch-results/batch-grade', batchResultIds)
       message.success(`已开始批量批改 ${batchResultIds.length} 个文档`)
+
+      // 如果有任务ID，开始监控批改进度
+      if (response.data?.task_id) {
+        completedMessageShownForTaskRef.current = null
+        setTaskCompletedShown(false)
+
+        setGradingProgress({
+          total: batchResultIds.length,
+          completed: 0,
+          failed: 0,
+          current: '准备开始批量批改...',
+          taskId: response.data.task_id,
+          isGrading: true
+        })
+
+        message.info('批量批改已开始，请等待完成...', 3)
+
+        if (gradingIntervalRef.current) {
+          clearInterval(gradingIntervalRef.current)
+          gradingIntervalRef.current = null
+        }
+        gradingIntervalRef.current = setInterval(() => {
+          pollGradingProgress(response.data.task_id)
+        }, 8000) // 每5秒查询一次进度
+      } else {
+        // 如果没有任务ID，延迟刷新
+        setTimeout(() => {
+          loadBatchResults()
+        }, 5000)
+      }
+
       setSelectedRowKeys([])
-      // 延迟刷新，给后台任务一些时间
-      setTimeout(() => {
-        loadBatchResults()
-      }, 2000)
     } catch (error) {
       console.error('批量批改失败:', error)
-      message.error('批量批改失败：' + (error.response?.data?.detail || error.message || '未知错误'))
+      message.error('批量批改失败：' + getErrorMessage(error))
     } finally {
       setBatchGrading(false)
     }
@@ -276,12 +495,13 @@ const GradingCenter = () => {
             console.error('批量删除错误:', response.data.errors)
           }
 
+          stopGradingProgress()
           // 刷新列表
           setSelectedRowKeys([])
           loadBatchResults()
         } catch (error) {
           console.error('批量删除失败:', error)
-          message.error('批量删除失败：' + (error.response?.data?.detail || error.message || '未知错误'))
+          message.error('批量删除失败：' + getErrorMessage(error))
         }
       }
     })
@@ -324,6 +544,34 @@ const GradingCenter = () => {
           批量删除 ({selectedRowKeys.length})
         </Button>
       </div>
+
+      {/* 批改进度条 */}
+      {gradingProgress.isGrading && (
+        <Card style={{ marginBottom: 16 }}>
+          <div style={{ marginBottom: 8 }}>
+            <span>批改进度：</span>
+            <span>{gradingProgress.completed + gradingProgress.failed} / {gradingProgress.total}</span>
+            {gradingProgress.failed > 0 && (
+              <span style={{ color: '#ff4d4f', marginLeft: 8 }}>
+                (失败: {gradingProgress.failed})
+              </span>
+            )}
+          </div>
+          {gradingProgress.current && (
+            <div style={{ marginBottom: 8, color: '#999', fontSize: '12px' }}>
+              {gradingProgress.current}
+            </div>
+          )}
+          <Progress
+            percent={gradingProgress.total > 0 ? Math.round(((gradingProgress.completed + gradingProgress.failed) / gradingProgress.total) * 100) : 0}
+            status={gradingProgress.completed + gradingProgress.failed >= gradingProgress.total ? "success" : "active"}
+            strokeColor={{
+              '0%': '#108ee9',
+              '100%': '#87d068',
+            }}
+          />
+        </Card>
+      )}
 
       <Table
         rowSelection={rowSelection}
@@ -439,8 +687,14 @@ const GradingCenter = () => {
               clearTimeout(uploadTimeoutRef.current)
               uploadTimeoutRef.current = null
             }
+            // 注意：不清除gradingIntervalRef，因为批改可能还在后台进行
+            // gradingIntervalRef会在批改完成后自动清除
             setUploadModalVisible(false)
             setFileList([])
+            // 只有在没有进行批改时才重置进度状态
+            if (!gradingProgress.isGrading) {
+              setGradingProgress({ total: 0, completed: 0, failed: 0, current: '', taskId: null, isGrading: false })
+            }
             form.resetFields()
             processingRef.current = false
           }
@@ -461,13 +715,14 @@ const GradingCenter = () => {
           <Form.Item label="上传文件">
             <Alert
               message="提示"
-              description={autoGrade 
+              description={autoGrade
                 ? "上传文件后会自动进行批改。支持单个文件或文件夹批量上传。"
                 : "上传文件后仅保存文件，不会自动批改。可以使用批量批改功能进行批改。支持单个文件或文件夹批量上传。"}
               type="info"
               showIcon
               style={{ marginBottom: 12 }}
             />
+
             <Upload
               directory={uploadMode === 'batch'}
               fileList={fileList}

@@ -51,21 +51,20 @@ class GradingResultResponse(BaseModel):
     id: int
     submission_id: int
     grader_id: int
-    score_terminology: float
-    score_history: float
-    score_theory: float
-    score_application: float
-    score_trends: float
-    score_references: float
-    score_structure: float
-    score_language: float
+    # 以下8个固定字段已废弃，保留仅为向后兼容，实际使用 manual_scores_json
+    score_terminology: Optional[float] = 0.0  # 已废弃，使用 manual_scores_json
+    score_history: Optional[float] = 0.0  # 已废弃，使用 manual_scores_json
+    score_theory: Optional[float] = 0.0  # 已废弃，使用 manual_scores_json
+    score_application: Optional[float] = 0.0  # 已废弃，使用 manual_scores_json
+    score_trends: Optional[float] = 0.0  # 已废弃，使用 manual_scores_json
+    score_references: Optional[float] = 0.0  # 已废弃，使用 manual_scores_json
+    score_structure: Optional[float] = 0.0  # 已废弃，使用 manual_scores_json
+    score_language: Optional[float] = 0.0  # 已废弃，使用 manual_scores_json
     total_score: float
     overall_comment: Optional[str] = None
     improvement_suggestions: Optional[str] = None
     confidence_score: Optional[float] = None
-    manual_scores_json: Optional[str] = None  # 动态评分结果
-    is_published: bool
-    published_at: Optional[datetime] = None
+    manual_scores_json: Optional[str] = None  # 动态评分结果（推荐使用）
     created_at: datetime
     
     class Config:

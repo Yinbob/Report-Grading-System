@@ -264,36 +264,30 @@ class PDFReportGenerator:
                 except (ValueError, TypeError):
                     continue
 
-                # 验证和修正：检查score和deduction是否被交换
-                if max_score_item > 0:
-                    # 如果score > max_score，说明score和deduction被交换了
-                    if score > max_score_item:
-                        # score大于满分，说明score和deduction被交换了，需要修正
-                        temp = score
-                        score = deduction
-                        deduction = temp
-                    # 如果 score + deduction != max_score（允许小的浮点误差）
-                    elif abs(score + deduction - max_score_item) > 0.01:
-                        # 检查是否score和deduction被交换了
-                        # 如果score看起来更像是扣分值（score较小且deduction较大），则交换
-                        if score < max_score_item / 2 and deduction > max_score_item / 2:
-                            # 可能被交换了，尝试交换后检查
-                            temp_score = deduction
-                            temp_deduction = score
-                            if abs(temp_score + temp_deduction - max_score_item) < abs(score + deduction - max_score_item):
-                                # 交换后更合理，进行交换
-                                score = temp_score
-                                deduction = temp_deduction
-                        else:
-                            # 没有被交换，重新计算deduction
-                            deduction = max_score_item - score
-                    
-                    # 确保score和deduction都在合理范围内
+                # 数据验证和一致性检查
+                try:
+                    score = float(score) if score is not None else 0.0
+                    max_score_item = float(max_score_item) if max_score_item is not None else 10.0
+                    deduction = float(deduction) if deduction is not None else max_score_item
+
+                    # 确保数据合理性
+                    if max_score_item <= 0:
+                        max_score_item = 10.0
+
+                    # 确保score在合理范围内
                     score = max(0, min(score, max_score_item))
-                    deduction = max(0, min(deduction, max_score_item))
-                    # 最终确保 score + deduction = max_score
-                    if abs(score + deduction - max_score_item) > 0.01:
-                        deduction = max_score_item - score
+
+                    # 重新计算deduction，确保数据一致性：deduction = max_score - score
+                    deduction = max_score_item - score
+
+                    # 最终验证：确保 deduction >= 0
+                    deduction = max(0, deduction)
+
+                except (ValueError, TypeError):
+                    # 如果数据转换失败，使用默认值
+                    score = 0.0
+                    max_score_item = 10.0
+                    deduction = 10.0
 
                 reason = score_info.get('reason', '') or score_info.get('comment', '')
                 

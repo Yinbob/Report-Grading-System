@@ -30,7 +30,5 @@ class User(Base):
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
     
     # Relationships
-    # 已删除班级关系 (ClassStudent, ClassTeacher)
-    # 已移除与 Submission 的关系，因为不再通过 User 建立学生外键
     grading_results = relationship("GradingResult", back_populates="grader")
 

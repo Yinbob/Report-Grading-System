@@ -89,13 +89,19 @@ async def handle_validation_exception(
         }
     )
     
+    simplified = []
+    for e in exc.errors():
+        loc = e.get("loc", [])
+        field = loc[-1] if isinstance(loc, (list, tuple)) and loc else "body"
+        simplified.append({"field": str(field), "message": e.get("msg", "无效")})
+    
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         content={
             "error": {
                 "message": "请求参数验证失败",
                 "code": "VALIDATION_ERROR",
-                "details": exc.errors()
+                "details": simplified
             }
         }
     )

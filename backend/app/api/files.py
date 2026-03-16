@@ -18,6 +18,8 @@ from app.core.file_processor.processor import FileProcessor
 from app.core.metadata_extractor.extractor import MetadataExtractor
 from app.config import settings
 from app.utils.logger import get_logger
+from app.utils.path_validator import validate_file_path
+from app.utils.exceptions import FileProcessingException
 import json
 import os
 
@@ -38,23 +40,23 @@ async def download_submission_file(
             detail="File not found"
         )
     
-    # Check access
     submission = version.submission
-    if None == UserRole.STUDENT and submission.student_id != 1:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied"
-        )
     
-    file_path = Path(version.file_path)
-    if not file_path.exists():
+    try:
+        safe_path = validate_file_path(version.file_path)
+    except FileProcessingException as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e.message)
+        )
+    if not safe_path.exists():
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="File not found on server"
         )
     
     return FileResponse(
-        path=str(file_path),
+        path=str(safe_path),
         filename=version.file_name,
         media_type='application/vnd.openxmlformats-officedocument.wordprocessingml.document'
     )
@@ -95,8 +97,6 @@ async def upload_teacher_document(
                 detail="作业不存在"
             )
         
-        # 已删除班级权限检查
-    
     # 保存文件
     import uuid
     from datetime import datetime
@@ -112,12 +112,9 @@ async def upload_teacher_document(
     try:
         # 从文件名提取元数据
         filename_metadata = metadata_extractor.extract_from_filename(file.filename)
-        
-        # 从文档内容提取元数据
-        doc_metadata = metadata_extractor.extract_from_document(file_path)
-        
-        # 合并元数据
-        metadata = {**filename_metadata, **doc_metadata}
+
+        # 只使用文件名元数据
+        metadata = filename_metadata
         
         # 提取结构化内容（不处理图片，加快上传速度）
         from app.models.grading import GradingRule
@@ -435,7 +432,14 @@ async def delete_teacher_document(
             detail="您没有权限删除此文档"
         )
     
-    file_path = Path(doc.file_path)
+    try:
+        safe_path = validate_file_path(doc.file_path)
+    except FileProcessingException as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e.message)
+        )
+    file_path = safe_path
     filename = doc.filename
     
     # 删除文件
@@ -479,15 +483,21 @@ async def download_teacher_document(
             detail="您没有权限下载此文档"
         )
     
-    file_path = Path(doc.file_path)
-    if not file_path.exists():
+    try:
+        safe_path = validate_file_path(doc.file_path)
+    except FileProcessingException as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e.message)
+        )
+    if not safe_path.exists():
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="文件不存在于服务器"
         )
     
     return FileResponse(
-        path=str(file_path),
+        path=str(safe_path),
         filename=doc.filename,
         media_type='application/vnd.openxmlformats-officedocument.wordprocessingml.document'
     )
@@ -520,9 +530,14 @@ async def delete_submission_file(
             detail="提交记录不存在"
         )
     
-    # 已删除班级权限检查
-    
-    file_path = Path(version.file_path)
+    try:
+        safe_path = validate_file_path(version.file_path)
+    except FileProcessingException as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e.message)
+        )
+    file_path = safe_path
     filename = version.file_name
     
     # 删除文件

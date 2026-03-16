@@ -23,22 +23,18 @@ class DocumentConverter:
         }
     
     def docx_to_html(self, file_path: str, annotations: List[Dict] = None) -> Dict:
-        """将Word文档转换为HTML（支持 .docx 和 .doc 格式）"""
+        """将Word文档转换为HTML（仅支持 .docx 格式）"""
         import os
         from pathlib import Path
-        
+
         # 检查文件是否存在
         if not os.path.exists(file_path):
             raise ValueError(f"文件不存在: {file_path}")
-        
+
         # 检查文件扩展名
         file_path_lower = file_path.lower()
-        if file_path_lower.endswith('.doc'):
-            # 处理 .doc 文件
-            return self._doc_to_html(file_path, annotations)
-        
         if not file_path_lower.endswith('.docx'):
-            raise ValueError(f"不支持的文件格式: {file_path}，仅支持 .doc 和 .docx 格式")
+            raise ValueError(f"不支持的文件格式: {file_path}，仅支持 .docx 格式")
         
         # 处理 .docx 文件
         # 尝试打开文档
@@ -223,118 +219,7 @@ class DocumentConverter:
                 .replace('"', '&quot;')
                 .replace("'", '&#39;'))
     
-    def _doc_to_html(self, file_path: str, annotations: List[Dict] = None) -> Dict:
-        """将 .doc 文件转换为HTML（简化版本，因为无法获取完整格式信息）"""
-        from app.core.file_processor.processor import FileProcessor
-        import os
-        
-        # 读取文件内容
-        with open(file_path, 'rb') as f:
-            file_content = f.read()
-        
-        # 使用 FileProcessor 解析 .doc 文件
-        file_processor = FileProcessor()
-        try:
-            text_content = file_processor.parse_doc_content(file_content, start_from_page=1)
-        except Exception as e:
-            raise ValueError(f"无法解析 .doc 文件 '{file_path}': {str(e)}")
-        
-        # 检查是否解析失败（返回了失败标识符）
-        if text_content.startswith("[DOC文件解析失败"):
-            raise ValueError(f"无法解析 .doc 文件 '{file_path}'，文件可能已损坏或格式不正确")
-        
-        # 将文本内容转换为HTML
-        html_content = []
-        sections = []
-        current_section = None
-        current_content = []
-        
-        annotations = annotations or []
-        annotation_map = self._build_annotation_map(annotations)
-        
-        # 按行处理文本
-        lines = text_content.split('\n')
-        para_idx = 0
-        
-        for line in lines:
-            line = line.strip()
-            if not line:
-                html_content.append('<p class="empty-line"></p>')
-                continue
-            
-            # 检查是否是章节标题
-            is_section_header = False
-            for keyword, section_key in self.section_keywords.items():
-                if keyword in line and len(line) < 50:
-                    # 保存上一个章节
-                    if current_section:
-                        sections.append({
-                            'key': current_section,
-                            'content': '\n'.join(current_content),
-                            'html': '\n'.join(current_content)
-                        })
-                    
-                    current_section = section_key
-                    current_content = []
-                    is_section_header = True
-                    
-                    # 添加章节标题
-                    html_content.append(f'<h2 class="section-header" data-section="{section_key}">{self._escape_html(line)}</h2>')
-                    break
-            
-            if not is_section_header:
-                # 处理普通段落
-                para_html = self._process_text_paragraph(line, para_idx, annotation_map)
-                html_content.append(para_html)
-                if current_section:
-                    current_content.append(line)
-                para_idx += 1
-        
-        # 保存最后一个章节
-        if current_section:
-            sections.append({
-                'key': current_section,
-                'content': '\n'.join(current_content),
-                'html': '\n'.join(current_content)
-            })
-        
-        # 生成完整HTML
-        full_html = self._generate_full_html('\n'.join(html_content))
-        
-        return {
-            'html': full_html,
-            'sections': sections,
-            'metadata': {
-                'paragraph_count': para_idx,
-                'table_count': 0,  # .doc 文件无法提取表格
-                'section_count': len(sections)
-            }
-        }
     
-    def _process_text_paragraph(self, text: str, para_idx: int, annotation_map: Dict) -> str:
-        """处理纯文本段落（用于 .doc 文件）"""
-        # 检查是否有批注
-        para_annotations = annotation_map.get(para_idx, [])
-        
-        # 检查是否有批注匹配
-        annotation_type = None
-        annotation_text = None
-        for ann in para_annotations:
-            ann_text = ann.get('text', '')
-            if ann_text in text or text in ann_text:
-                annotation_type = ann.get('type', '')
-                annotation_text = ann_text
-                break
-        
-        # 添加批注类和标题
-        annotation_class = ''
-        annotation_attrs = ''
-        if annotation_type:
-            annotation_class = f' has-annotation annotation-{annotation_type}'
-            annotation_attrs = f' title="批注类型: {annotation_type}\\n内容: {annotation_text}"'
-        
-        escaped_text = self._escape_html(text)
-        return f'<p class="paragraph{annotation_class}" data-para-idx="{para_idx}"{annotation_attrs}>{escaped_text}</p>'
     
     def _generate_full_html(self, content: str) -> str:
         """生成完整的HTML文档"""

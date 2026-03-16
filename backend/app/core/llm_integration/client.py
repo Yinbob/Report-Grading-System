@@ -8,23 +8,42 @@ from app.config import settings
 from app.utils.logger import get_logger
 
 logger = get_logger("llm_client")
+console_logger = get_logger()
+
+_MAX_LOG_CONTENT_LEN = 8000
+
+
+def _format_messages_for_log(messages: List[Dict], max_len: int = _MAX_LOG_CONTENT_LEN) -> str:
+    parts = []
+    for i, m in enumerate(messages):
+        role = m.get("role", "unknown")
+        content = m.get("content", "")
+        if not isinstance(content, str):
+            content = str(content)
+        if len(content) > max_len:
+            content = content[:max_len] + f"\n...(已截断，共 {len(content)} 字符)"
+        parts.append(f"--- message[{i}] role={role} ---\n{content}")
+    return "\n".join(parts)
 
 
 class LLMClient:
     """Unified LLM client interface"""
     
-    def __init__(self, api_key: Optional[str] = None, api_base: Optional[str] = None, 
-                 model: Optional[str] = None, timeout: Optional[int] = None, 
-                 max_retries: Optional[int] = None):
+    def __init__(self, api_key: Optional[str] = None, api_base: Optional[str] = None,
+                 model: Optional[str] = None, timeout: Optional[int] = None,
+                 max_retries: Optional[int] = None, max_tokens: Optional[int] = None,
+                 request_interval_seconds: Optional[float] = None):
         """
         Initialize LLM client with optional custom configuration.
         If not provided, falls back to settings.
         """
-        self.api_key = api_key or settings.LLM_API_KEY
-        self.api_base = api_base or settings.LLM_API_BASE
-        self.model = model or settings.LLM_MODEL
-        self.timeout = timeout or settings.LLM_TIMEOUT
-        self.max_retries = max_retries or settings.LLM_MAX_RETRIES
+        self.api_key = api_key if api_key else settings.LLM_API_KEY
+        self.api_base = api_base if api_base else settings.LLM_API_BASE
+        self.model = model if model else settings.LLM_MODEL
+        self.timeout = timeout if timeout is not None else settings.LLM_TIMEOUT
+        self.max_retries = max_retries if max_retries is not None else settings.LLM_MAX_RETRIES
+        self.max_tokens = max_tokens if max_tokens is not None else getattr(settings, "LLM_MAX_TOKENS", 4096)
+        self.request_interval_seconds = request_interval_seconds
     
     def _build_prompt(self, template: str, **kwargs) -> str:
         """Build prompt from template with variables (enhanced)"""
@@ -40,9 +59,8 @@ class LLMClient:
             prompt = prompt.replace(f'{{{key}}}', str_value)
 
         # 处理未定义的变量，保留原样或替换为空
-        # 移除未定义的 {{variable}} 占位符 - 这里需要使用正则表达式
-        prompt = re.sub(r'\{\{[\w_]+\}\}', '', prompt)
-
+        # 移除未定义的 {{variable}} 占位符
+        prompt = re.sub(r'\{\{[\w_]+\}\}', '', prompt).strip()
         return prompt
     
     async def _call_api(self, messages: List[Dict], temperature: float = 0.7) -> Optional[str]:
@@ -89,6 +107,7 @@ class LLMClient:
             "model": self.model,
             "messages": messages,
             "temperature": temperature,
+            "max_tokens": self.max_tokens,
         }
         
         # Build URL: Smart detection based on URL structure
@@ -116,8 +135,12 @@ class LLMClient:
                 # Default: OpenAI-compatible format (v1)
                 url = f"{api_base_clean}/v1/chat/completions"
         
-        # Debug logging
-        logger.debug(f"LLM API调用 - URL: {url}, Model: {self.model}, Temperature: {temperature}, Messages: {len(messages)} 条")
+        # 大模型调用日志（INFO 便于调试）
+        console_logger.info(
+            "[LLM] 请求 -> model=%s url=%s messages=%d temperature=%.2f max_tokens=%s",
+            self.model, url, len(messages), temperature, self.max_tokens
+        )
+        console_logger.info("[LLM] 模型输入:\n%s", _format_messages_for_log(messages))
         
         for attempt in range(self.max_retries):
             try:
@@ -125,8 +148,20 @@ class LLMClient:
                     response = await client.post(url, headers=headers, json=data)
                     response.raise_for_status()
                     result = response.json()
-                    logger.debug(f"LLM API调用成功 - Model: {self.model}")
-                    return result["choices"][0]["message"]["content"]
+                    if not isinstance(result, dict) or "choices" not in result or not result["choices"]:
+                        logger.warning("[LLM] 响应格式异常: choices 为空或缺失")
+                        return None
+                    msg = result["choices"][0].get("message") if result["choices"] else None
+                    content = msg.get("content") if isinstance(msg, dict) else None
+                    if content is None:
+                        return None
+                    out = (content or "").strip() or None
+                    if out is not None:
+                        out_preview = out if len(out) <= _MAX_LOG_CONTENT_LEN else (
+                            out[:_MAX_LOG_CONTENT_LEN] + f"\n...(已截断，共 {len(out)} 字符)"
+                        )
+                        console_logger.info("[LLM] 模型输出 (长度=%d 字符):\n%s", len(out), out_preview)
+                    return out
             except httpx.HTTPStatusError as e:
                 # Provide more detailed error information
                 error_detail = f"HTTP {e.response.status_code}"
@@ -139,21 +174,28 @@ class LLMClient:
                             error_detail += f": {error_body['error'].get('message', str(error_body['error']))}"
                         else:
                             error_detail += f": {error_body['error']}"
-                except:
+                except Exception:
                     error_detail += f": {e.response.text[:200]}"
                 
-                # 对于429错误（并发过高），增加更长的等待时间
+                # 对于429错误（速率限制），使用更长等待并优先使用服务端 Retry-After
                 if e.response.status_code == 429:
-                    wait_time = (attempt + 1) * 3  # 3秒、6秒、9秒
+                    retry_after = e.response.headers.get("Retry-After")
+                    if retry_after:
+                        try:
+                            wait_time = int(retry_after)
+                        except ValueError:
+                            wait_time = 15 * (attempt + 1)
+                    else:
+                        wait_time = 15 * (attempt + 1)  # 无 Retry-After 时 15、30、45 秒
                     logger.warning(
-                        f"LLM API调用失败 (尝试 {attempt + 1}/{self.max_retries}): {error_detail}，等待 {wait_time} 秒后重试",
+                        f"[LLM] 失败 (尝试 {attempt + 1}/{self.max_retries}): {error_detail}，等待 {wait_time} 秒后重试",
                         extra={"attempt": attempt + 1, "max_retries": self.max_retries, "url": url}
                     )
                     import asyncio
                     await asyncio.sleep(wait_time)
                 else:
                     logger.warning(
-                        f"LLM API调用失败 (尝试 {attempt + 1}/{self.max_retries}): {error_detail}",
+                        f"[LLM] 失败 (尝试 {attempt + 1}/{self.max_retries}): {error_detail}",
                         extra={"attempt": attempt + 1, "max_retries": self.max_retries, "url": url}
                     )
                     # 其他错误也稍作等待
@@ -165,7 +207,7 @@ class LLMClient:
                 continue
             except Exception as e:
                 logger.warning(
-                    f"LLM API调用异常 (尝试 {attempt + 1}/{self.max_retries}): {str(e)}",
+                    f"[LLM] 异常 (尝试 {attempt + 1}/{self.max_retries}): {str(e)}",
                     extra={"attempt": attempt + 1, "max_retries": self.max_retries},
                     exc_info=True
                 )
@@ -174,7 +216,11 @@ class LLMClient:
                 continue
         
         return None
-    
+
+    async def call_api(self, messages: List[Dict], temperature: float = 0.7) -> Optional[str]:
+        """Public API for calling LLM (used by section_matcher etc.)."""
+        return await self._call_api(messages, temperature)
+
     async def grade_section(
         self,
         prompt_template: str,
@@ -201,7 +247,7 @@ class LLMClient:
         
         # 如果prompt模板中没有章节内容占位符，自动添加章节内容
         if not has_section_content_placeholder and section_content:
-            logger.warning(f"Prompt模板中未找到章节内容占位符（{{{{section_content}}}}或{{section_content}}），自动将章节内容添加到prompt末尾")
+            logger.debug(f"Prompt模板中未找到章节内容占位符，自动将章节内容添加到prompt末尾")
             prompt = f"{prompt}\n\n请批改以下章节内容：\n\n{section_content}"
         
         logger.debug(f"构建Prompt模板 - 章节: {section_type}, 模板长度: {len(prompt_template)} 字符, 最终Prompt长度: {len(prompt)} 字符")
@@ -293,6 +339,10 @@ class LLMClient:
         # Add raw_response to result for debugging
         result["raw_response"] = response_text
         
+        console_logger.info(
+            "[LLM] 章节批改完成: %s, 扣分: %s, 置信度: %s",
+            section_type, result.get('score_deduction', 0), result.get('confidence', 0.5)
+        )
         logger.debug(
             f"章节评分完成 - 章节: {section_type}, "
             f"扣分: {result.get('score_deduction', 0)}, "
@@ -581,14 +631,16 @@ class LLMClient:
         prompt_templates: Dict[str, str],
         **kwargs
     ) -> Dict[str, Dict]:
-        """Grade multiple sections sequentially (串行处理，避免429错误)"""
+        """Grade multiple sections sequentially with fixed delay to avoid rate limit."""
+        import asyncio
         results = {}
-        
-        # 串行处理每个章节，避免并发过高导致429错误
+        interval = self.request_interval_seconds if self.request_interval_seconds is not None else getattr(settings, "LLM_REQUEST_INTERVAL_SECONDS", 2.0)
+        min_interval = max(0.0, float(interval))
+
         for section_key, section_content in sections.items():
             if section_key in prompt_templates:
                 try:
-                    logger.debug(f"开始评分章节: {section_key}")
+                    console_logger.info("[LLM] 开始批改章节: %s", section_key)
                     result = await self.grade_section(
                         prompt_templates[section_key],
                         section_content,
@@ -596,19 +648,21 @@ class LLMClient:
                         **kwargs
                     )
                     results[section_key] = result
-                    logger.debug(
-                        f"章节评分完成 - 章节: {section_key}, 扣分: {result.get('score_deduction', 0)}, "
-                        f"置信度: {result.get('confidence', 0)}"
+                    console_logger.info(
+                        "[LLM] 章节批改完成: %s, 扣分: %s, 置信度: %s",
+                        section_key, result.get('score_deduction', 0), result.get('confidence', 0)
                     )
                 except Exception as e:
                     logger.error(f"章节评分失败: {section_key}, 错误: {str(e)}", exc_info=True)
                     results[section_key] = {
-                        "score_deduction": 0,
+                        "score_deduction": None,
                         "reason": f"批改失败: {str(e)}",
                         "suggestion": "请手动检查此部分",
                         "confidence": 0.0,
-                        "examples": []
+                        "examples": [],
+                        "grading_failed": True,
                     }
-        
+                if min_interval > 0:
+                    await asyncio.sleep(min_interval)
         return results
 

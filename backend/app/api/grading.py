@@ -1,12 +1,13 @@
 """
 Grading API routes
 """
+from datetime import datetime, timezone, timedelta
 from typing import List, Optional
+from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
 from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy import func
 from app.database import get_db
-# 已移除认证依赖
 from app.models.submission import Submission
 from app.models.grading import GradingResult, GradingRule, BatchGradingResult
 from app.models.batch_task import BatchGradingTask, BatchTaskStatus
@@ -20,6 +21,26 @@ router = APIRouter(prefix="/api/grading", tags=["grading"])
 logger = get_logger("grading")
 
 
+def mark_stale_batch_tasks(db: Session, older_than_minutes: int = 30) -> int:
+    """将超过指定分钟数未更新的 RUNNING 批改任务标记为 FAILED，返回处理数量。"""
+    threshold = datetime.now(timezone.utc) - timedelta(minutes=older_than_minutes)
+    tasks = db.query(BatchGradingTask).filter(BatchGradingTask.status == BatchTaskStatus.RUNNING).all()
+    count = 0
+    for task in tasks:
+        last = task.updated_at or task.created_at
+        if last is None:
+            continue
+        if getattr(last, "tzinfo", None) is None:
+            last = last.replace(tzinfo=timezone.utc)
+        if last < threshold:
+            task.status = BatchTaskStatus.FAILED
+            task.error_message = (task.error_message or "") + "; 超时未更新，已自动标记为失败"
+            count += 1
+    if count:
+        db.commit()
+    return count
+
+
 @router.get("/todo", response_model=List[dict])
 async def get_todo_list(
     assignment_id: Optional[int] = None,
@@ -27,12 +48,9 @@ async def get_todo_list(
     db: Session = Depends(get_db)
 ):
     """Get list of submissions to grade"""
-    # 已删除班级功能，不再支持 class_id 过滤
     
-    # 预加载所有需要的关系
     query = db.query(Submission).options(
         selectinload(Submission.versions),
-        # 已移除学生关系
         selectinload(Submission.assignment),
         selectinload(Submission.grading_result)
     )
@@ -62,9 +80,9 @@ async def get_todo_list(
             "assignment_id": submission.assignment_id,
             "assignment_title": submission.assignment.title if submission.assignment else "N/A",
             "student_id": submission.student_id,
-            "student_name": "N/A",  # 已移除学生关系
-            "student_number": "N/A",  # 已移除学生关系
-            "class_name": "N/A",  # 已删除班级功能
+            "student_name": "N/A",
+            "student_number": "N/A",
+            "class_name": "N/A",
             "status": submission.status.value,
             "version": submission.current_version,
             "submitted_at": latest_version.submitted_at if latest_version else None,
@@ -83,7 +101,6 @@ async def auto_grade_submission(
     """Trigger automatic grading for a submission"""
     submission = db.query(Submission).options(
         selectinload(Submission.versions),
-        # 已移除学生关系
         selectinload(Submission.assignment)
     ).filter(Submission.id == submission_id).first()
     if not submission:
@@ -109,7 +126,7 @@ async def auto_grade_submission(
     grading_result_id = grading_result.id
     latest_version_file_path = latest_version.file_path
     latest_version_file_name = latest_version.file_name
-    student_name = "学生"  # 已移除学生关系，使用默认值
+    student_name = "学生"
     course_name = submission.assignment.course_name
     grader_user_id = 1  # 使用默认用户ID
     
@@ -288,8 +305,8 @@ async def get_teacher_document_grading_result(
         try:
             metadata = json.loads(doc.metadata_json)
             grading_result = metadata.get('grading_result')
-        except:
-            pass
+        except json.JSONDecodeError as e:
+            logger.debug(f"metadata_json 解析失败 doc_id={doc.id}: {e}")
     
     return {
         "document_id": doc.id,
@@ -358,7 +375,6 @@ async def batch_auto_grade(
                 try:
                     submission = background_db.query(Submission).options(
                         selectinload(Submission.versions),
-                        # 已移除学生关系
                         selectinload(Submission.assignment)
                     ).filter(Submission.id == submission_id).first()
                     
@@ -385,7 +401,7 @@ async def batch_auto_grade(
                             submission_id=submission.id,
                             file_path=latest_version.file_path,
                             filename=latest_version.file_name,
-                            student_name="学生",  # 已移除学生关系
+                            student_name="学生",
                             course_name=submission.assignment.course_name
                         )
                         
@@ -563,53 +579,6 @@ async def manual_grade(
     return grading_result
 
 
-@router.post("/submissions/{submission_id}/publish", response_model=GradingResultResponse)
-async def publish_grading(
-    submission_id: int,
-    db: Session = Depends(get_db)
-):
-    """Publish grading result"""
-    submission = db.query(Submission).options(
-        selectinload(Submission.grading_result)
-    ).filter(Submission.id == submission_id).first()
-    if not submission:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Submission not found"
-        )
-    
-    grading_result = submission.grading_result
-    if not grading_result:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No grading result found"
-        )
-    
-    workflow = WorkflowManager(db)
-    workflow.publish_result(grading_result)
-    
-    return grading_result
-
-
-@router.post("/submissions/{submission_id}/request-revision")
-async def request_revision(
-    submission_id: int,
-    db: Session = Depends(get_db)
-):
-    """Request student to revise"""
-    submission = db.query(Submission).filter(Submission.id == submission_id).first()
-    if not submission:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Submission not found"
-        )
-    
-    workflow = WorkflowManager(db)
-    workflow.request_revision(submission)
-    
-    return {"message": "Revision requested"}
-
-
 @router.get("/submissions/{submission_id}/result", response_model=GradingResultResponse)
 async def get_grading_result(
     submission_id: int,
@@ -625,7 +594,6 @@ async def get_grading_result(
             detail="Submission not found"
         )
     
-    # 已移除访问控制
     grading_result = submission.grading_result
     if not grading_result:
         raise HTTPException(
@@ -651,7 +619,6 @@ async def export_grading_pdf(
     
     submission = db.query(Submission).options(
         selectinload(Submission.versions),
-        # 已移除学生关系
         selectinload(Submission.assignment),
         selectinload(Submission.grading_result)
     ).filter(Submission.id == submission_id).first()
@@ -661,7 +628,6 @@ async def export_grading_pdf(
             detail="Submission not found"
         )
     
-    # 已移除访问控制
     grading_result = submission.grading_result
     if not grading_result:
         raise HTTPException(
@@ -671,7 +637,13 @@ async def export_grading_pdf(
     
     # 准备数据
     import json
-    ai_analysis = json.loads(grading_result.ai_analysis_json) if grading_result.ai_analysis_json else {}
+    try:
+        ai_analysis = json.loads(grading_result.ai_analysis_json) if grading_result.ai_analysis_json else {}
+    except json.JSONDecodeError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"批改结果数据损坏，无法导出PDF: {str(e)}"
+        )
     ai_sections = ai_analysis.get('sections', {})
 
     # 优先使用manual_scores_json（动态评分），如果没有则使用旧的固定字段
@@ -684,108 +656,108 @@ async def export_grading_pdf(
             for section_type, score_data in manual_scores.items():
                 if isinstance(score_data, dict):
                     score = score_data.get('score', 0)
-                    max_score = score_data.get('max_score', 10)
-                    comment = score_data.get('comment', '')
+                    teacher_comment = score_data.get('comment', '')
+
+                    # 获取max_score（优先从score_data获取，如果没有则从规则获取）
+                    max_score = score_data.get('max_score')
+                    if max_score is None or max_score == '':
+                        try:
+                            from app.models.grading import GradingRule
+                            # 获取该课程的评分规则
+                            rules = db.query(GradingRule).filter(
+                                GradingRule.is_active == True,
+                                GradingRule.course_name == submission.assignment.course_name
+                            ).all()
+                            grading_rules = {rule.section_type: rule for rule in rules}
+
+                            # 查找对应的规则
+                            rule = grading_rules.get(section_type)
+                            if rule and rule.max_score:
+                                max_score = rule.max_score
+                            else:
+                                max_score = 10.0  # 默认满分
+                        except Exception as e:
+                            max_score = 10.0  # 获取失败时使用默认值
+
+                    # 确保教师输入的得分数据正确
+                    try:
+                        score = float(score) if score is not None else 0.0
+                        max_score = float(max_score) if max_score is not None else 10.0
+
+                        # 验证教师输入的得分合理性
+                        if score > max_score:
+                            logger.warning(f"教师输入得分 {score} 超过满分 {max_score}，调整为满分")
+                            score = max_score
+                        elif score < 0:
+                            logger.warning(f"教师输入得分 {score} 为负数，调整为0分")
+                            score = 0.0
+
+                        # 计算扣分：扣分 = 满分 - 得分
+                        deduction = max_score - score
+
+                    except (ValueError, TypeError) as e:
+                        logger.warning(f"教师评分数据格式错误: {e}，使用默认值")
+                        score = 0.0
+                        max_score = 10.0
+                        deduction = 10.0
 
                     # 获取对应的AI分析数据（如果存在）
                     ai_section = ai_sections.get(section_type, {})
-                    reason = ai_section.get('reason', '') if ai_section else ''
-                    suggestion = ai_section.get('suggestion', '') if ai_section else ''
+                    ai_reason = ai_section.get('reason', '') if ai_section else ''
+                    ai_suggestion = ai_section.get('suggestion', '') if ai_section else ''
+
+                    # 教师评语优先，AI评语作为补充
+                    reason = teacher_comment or ai_reason
+                    suggestion = ai_suggestion  # AI建议可以保留
 
                     detailed_scores[section_type] = {
                         'score': score,
                         'max_score': max_score,
-                        'deduction': max_score - score,
+                        'deduction': deduction,
                         'reason': reason,
-                        'suggestion': suggestion
+                        'suggestion': suggestion,
+                        'comment': teacher_comment,  # 保存原始教师评语
+                        'ai_reason': ai_reason,      # 保存AI评语以备后用
+                        'ai_suggestion': ai_suggestion
                     }
-        except (json.JSONDecodeError, TypeError):
-            # 如果解析失败，回退到旧的固定字段
-            pass
+        except (json.JSONDecodeError, TypeError) as e:
+            logger.warning(f"解析 manual_scores_json 失败: {e}")
 
-    # 如果没有动态评分或解析失败，使用旧的固定字段（向后兼容）
-    if not detailed_scores:
+    # 如果没有动态评分，尝试从 AI 分析中提取（仅作为备用方案）
+    if not detailed_scores and ai_sections:
         # 获取该课程的评分规则，用于确定正确的满分
         grading_rules = {}
         try:
             from app.models.grading import GradingRule
             rules = db.query(GradingRule).filter(
-                GradingRule.is_active == True,
-                GradingRule.course_name == submission.assignment.course_name
+                GradingRule.is_active == True
             ).all()
             grading_rules = {rule.section_type: rule for rule in rules}
         except Exception as e:
-            # 如果获取规则失败，使用默认规则
-            pass
+            logger.warning(f"获取评分规则失败: {e}")
 
-        # 建立从英文字段到中文section_type的映射
-        legacy_to_chinese_mapping = {
-            'terminology': '专业术语列表',
-            'history': '发展历史',
-            'theory': '相关理论、技术及算法介绍',
-            'application': '应用案例及分析',
-            'trends': '相关技术的未来发展趋势及我的评价',
-            'references': '参考文献',
-            # 注意：旧系统只有8个字段，但现在有8个规则
-            # score_structure 和 score_language 可能没有对应的规则，或者映射需要调整
-        }
-
-        legacy_mapping = {
-            'terminology': grading_result.score_terminology,
-            'history': grading_result.score_history,
-            'theory': grading_result.score_theory,
-            'application': grading_result.score_application,
-            'trends': grading_result.score_trends,
-            'references': grading_result.score_references,
-            'structure': grading_result.score_structure,
-            'language': grading_result.score_language
-        }
-
-        # 同时处理没有对应旧字段的新规则
-        # 这些规则的分数可能存储在其他地方，或者需要特殊处理
-        additional_sections = {
-            '必读经典论文': 5.0,  # 默认分数，如果没有则跳过
-            '必读经典著作': 5.0   # 默认分数，如果没有则跳过
-        }
-
-        for section_key, score in legacy_mapping.items():
-            if score is not None:
-                # 使用中文section_type来查找规则
-                chinese_section_type = legacy_to_chinese_mapping.get(section_key, section_key)
-
-                # 尝试从规则中获取正确的满分，如果没有则使用默认10分
+        # 从 AI 分析中提取评分信息
+        for section_type, ai_data in ai_sections.items():
+            if isinstance(ai_data, dict):
+                # 尝试从规则中获取满分
                 max_score = 10.0
-                if chinese_section_type in grading_rules:
-                    max_score = grading_rules[chinese_section_type].max_score or 10.0
+                if section_type in grading_rules:
+                    max_score = grading_rules[section_type].max_score or 10.0
+                
+                # 从 AI 分析中提取分数（如果有）
+                score = ai_data.get('score', 0)
+                if score == 0:
+                    # 如果没有分数，尝试从扣分计算
+                    deduction = ai_data.get('score_deduction', 0)
+                    score = max(0, max_score - deduction)
 
-                detailed_scores[chinese_section_type] = {
+                detailed_scores[section_type] = {
                     'score': score,
                     'max_score': max_score,
                     'deduction': max_score - score,
-                    'reason': ai_sections.get(chinese_section_type, {}).get('reason', ''),
-                    'suggestion': ai_sections.get(chinese_section_type, {}).get('suggestion', '')
+                    'reason': ai_data.get('reason', ''),
+                    'suggestion': ai_data.get('suggestion', '')
                 }
-
-        # 处理没有对应旧字段的新规则（如果有分数数据的话）
-        # 这些规则在旧系统中没有对应的字段，但可能在AI分析中有数据
-        for section_type, rule in grading_rules.items():
-            if section_type not in detailed_scores:
-                # 检查AI分析中是否有这个规则的数据
-                if section_type in ai_sections:
-                    ai_data = ai_sections[section_type]
-                    if isinstance(ai_data, dict):
-                        score = ai_data.get('score', 0)
-                        max_score = rule.max_score or 10.0
-                        reason = ai_data.get('reason', '')
-                        suggestion = ai_data.get('suggestion', '')
-
-                        detailed_scores[section_type] = {
-                            'score': score,
-                            'max_score': max_score,
-                            'deduction': max_score - score,
-                            'reason': reason,
-                            'suggestion': suggestion
-                        }
 
     # 构建评分结果字典
     grading_data = {
@@ -809,8 +781,8 @@ async def export_grading_pdf(
     generator = PDFReportGenerator()
     generator.generate_grading_report(
         output_path=str(pdf_path),
-        student_name="学生",  # 已移除学生关系
-        student_id="",  # 已移除学生关系
+        student_name="学生",
+        student_id="",
         assignment_title=submission.assignment.title,
         course_name=submission.assignment.course_name,
         grading_result=grading_data,
@@ -891,6 +863,7 @@ async def get_batch_grading_results(
 @router.get("/all-grading-results")
 async def get_all_grading_results(
     course_name: Optional[str] = None,
+    limit: int = 100,  # 添加分页限制，默认返回最近100条记录
     db: Session = Depends(get_db)
 ):
     """获取所有有批改结果的文档（包括TeacherDocument和BatchGradingResult）"""
@@ -908,7 +881,7 @@ async def get_all_grading_results(
     if course_name:
         teacher_docs_query = teacher_docs_query.filter(TeacherDocument.course_name == course_name)
     
-    teacher_docs = teacher_docs_query.all()
+    teacher_docs = teacher_docs_query.order_by(TeacherDocument.created_at.desc()).limit(limit).all()
     
     for doc in teacher_docs:
         try:
@@ -939,11 +912,12 @@ async def get_all_grading_results(
     
     # 2. 获取BatchGradingResult
     batch_results_query = db.query(BatchGradingResult)
-    
+
     if course_name:
         batch_results_query = batch_results_query.filter(BatchGradingResult.course_name == course_name)
-    
-    batch_results = batch_results_query.order_by(BatchGradingResult.created_at.desc()).all()
+
+    # 添加分页限制，按创建时间倒序排列
+    batch_results = batch_results_query.order_by(BatchGradingResult.created_at.desc()).limit(limit).all()
     
     for batch_result in batch_results:
         # 判断是否已批改：有ai_analysis_json或total_score不为0
@@ -986,6 +960,67 @@ async def get_batch_grading_result(
         )
     
     return BatchGradingResultResponse.model_validate(result)
+
+
+class BatchResultMetadataUpdate(BaseModel):
+    """批量批改结果元数据更新"""
+    student_name: Optional[str] = None
+    student_id: Optional[str] = None
+    course_name: Optional[str] = None
+    # 额外的标题信息，存入 metadata_json 中，方便后续展示/导出
+    assignment_title: Optional[str] = None
+    document_title: Optional[str] = None
+
+
+@router.put("/batch-results/{result_id}/metadata", response_model=BatchGradingResultResponse)
+async def update_batch_result_metadata(
+    result_id: int,
+    metadata_update: BatchResultMetadataUpdate,
+    db: Session = Depends(get_db)
+):
+    """更新批量批改结果的元数据（学生姓名、学号、课程名称）"""
+    batch_result = db.query(BatchGradingResult).filter(
+        BatchGradingResult.id == result_id
+    ).first()
+
+    if not batch_result:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="批改结果不存在"
+        )
+
+    # 先更新直接映射到表字段的基础信息
+    base_update_dict = metadata_update.model_dump(
+        exclude_unset=True,
+        include={"student_name", "student_id", "course_name"},
+    )
+    for key, value in base_update_dict.items():
+        if value is not None:
+            setattr(batch_result, key, value)
+
+    # 再把标题类字段落到 metadata_json，避免破坏现有结构
+    title_update_dict = metadata_update.model_dump(
+        exclude_unset=True,
+        include={"assignment_title", "document_title"},
+    )
+    if title_update_dict:
+        import json
+
+        existing_metadata = {}
+        if batch_result.metadata_json:
+            try:
+                existing_metadata = json.loads(batch_result.metadata_json)
+            except json.JSONDecodeError:
+                existing_metadata = {}
+
+        existing_metadata.update(
+            {k: v for k, v in title_update_dict.items() if v is not None}
+        )
+        batch_result.metadata_json = json.dumps(existing_metadata, ensure_ascii=False)
+
+    db.commit()
+    db.refresh(batch_result)
+    return BatchGradingResultResponse.model_validate(batch_result)
 
 
 @router.post("/batch-results/{result_id}/manual-grade", response_model=BatchGradingResultResponse)
@@ -1051,16 +1086,14 @@ async def get_batch_task_status(
 ):
     """Get batch grading task status"""
     import json
-    
+
     task = db.query(BatchGradingTask).filter(BatchGradingTask.id == task_id).first()
     if not task:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Batch task not found"
         )
-    
-    # 已移除权限检查
-    
+
     # Parse JSON fields
     submission_ids = []
     failed_submission_ids = []
@@ -1071,12 +1104,12 @@ async def get_batch_task_status(
             failed_submission_ids = json.loads(task.failed_submission_ids_json)
     except json.JSONDecodeError:
         pass
-    
+
     # Calculate progress percentage
     progress = 0.0
     if task.total_count > 0:
         progress = (task.completed_count + task.failed_count) / task.total_count * 100
-    
+
     return {
         "id": task.id,
         "task_type": task.task_type,
@@ -1092,6 +1125,109 @@ async def get_batch_task_status(
         "updated_at": task.updated_at.isoformat() if task.updated_at else None,
         "completed_at": task.completed_at.isoformat() if task.completed_at else None
     }
+
+
+@router.get("/current-batch-task")
+async def get_current_batch_task(
+    db: Session = Depends(get_db)
+):
+    """获取当前用户正在进行的批改任务（仅返回近期有更新的 RUNNING 任务，避免僵死任务一直显示进度）"""
+    task = db.query(BatchGradingTask).filter(
+        BatchGradingTask.status == BatchTaskStatus.RUNNING
+    ).order_by(BatchGradingTask.created_at.desc()).first()
+
+    if not task:
+        return None
+
+    threshold = datetime.now(timezone.utc) - timedelta(minutes=30)
+    last_touch = task.updated_at or task.created_at
+    if last_touch is not None:
+        if last_touch.tzinfo is None:
+            last_touch = last_touch.replace(tzinfo=timezone.utc)
+        if last_touch < threshold:
+            mark_stale_batch_tasks(db, older_than_minutes=30)
+            return None
+
+    # Parse JSON fields
+    import json
+    submission_ids = []
+    failed_submission_ids = []
+    try:
+        if task.submission_ids_json:
+            submission_ids = json.loads(task.submission_ids_json)
+        if task.failed_submission_ids_json:
+            failed_submission_ids = json.loads(task.failed_submission_ids_json)
+    except json.JSONDecodeError:
+        pass
+
+    # Calculate progress percentage
+    progress = 0.0
+    if task.total_count > 0:
+        progress = (task.completed_count + task.failed_count) / task.total_count * 100
+
+    return {
+        "id": task.id,
+        "task_type": task.task_type,
+        "status": task.status.value,
+        "total_count": task.total_count,
+        "completed_count": task.completed_count,
+        "failed_count": task.failed_count,
+        "progress": round(progress, 2),
+        "submission_ids": submission_ids,
+        "failed_submission_ids": failed_submission_ids,
+        "error_message": task.error_message,
+        "created_at": task.created_at.isoformat() if task.created_at else None,
+        "updated_at": task.updated_at.isoformat() if task.updated_at else None,
+        "completed_at": task.completed_at.isoformat() if task.completed_at else None
+    }
+
+
+@router.get("/batch-tasks/active")
+async def get_active_batch_tasks(
+    db: Session = Depends(get_db)
+):
+    """获取当前用户所有正在进行的批改任务"""
+    import json
+
+    # 获取所有正在运行的批改任务（状态为pending或running）
+    active_tasks = db.query(BatchGradingTask).filter(
+        BatchGradingTask.status.in_([BatchTaskStatus.PENDING, BatchTaskStatus.RUNNING])
+    ).all()
+
+    result = []
+    for task in active_tasks:
+        # Parse JSON fields
+        submission_ids = []
+        failed_submission_ids = []
+        try:
+            if task.submission_ids_json:
+                submission_ids = json.loads(task.submission_ids_json)
+            if task.failed_submission_ids_json:
+                failed_submission_ids = json.loads(task.failed_submission_ids_json)
+        except json.JSONDecodeError:
+            pass
+
+        # Calculate progress percentage
+        progress = 0.0
+        if task.total_count > 0:
+            progress = (task.completed_count + task.failed_count) / task.total_count * 100
+
+        result.append({
+            "id": task.id,
+            "task_type": task.task_type,
+            "status": task.status.value,
+            "total_count": task.total_count,
+            "completed_count": task.completed_count,
+            "failed_count": task.failed_count,
+            "progress": round(progress, 2),
+            "submission_ids": submission_ids,
+            "failed_submission_ids": failed_submission_ids,
+            "error_message": task.error_message,
+            "created_at": task.created_at.isoformat() if task.created_at else None,
+            "updated_at": task.updated_at.isoformat() if task.updated_at else None,
+        })
+
+    return {"active_tasks": result}
 
 
 @router.delete("/batch-results/{result_id}")
@@ -1162,13 +1298,41 @@ async def batch_grade_batch_results(
             detail="部分批改结果不存在"
         )
 
+    # 创建批量批改任务记录（用于进度跟踪）
+    import json
+    from datetime import datetime
+    batch_task = BatchGradingTask(
+        user_id=1,
+        task_type="batch_results_batch_grade",  # 区分不同类型的批量任务
+        total_count=len(result_ids),
+        completed_count=0,
+        failed_count=0,
+        status=BatchTaskStatus.PENDING,
+        submission_ids_json=json.dumps(result_ids, ensure_ascii=False),  # 这里存储的是batch_result_ids
+        failed_submission_ids_json=json.dumps([], ensure_ascii=False)
+    )
+    db.add(batch_task)
+    db.commit()
+    db.refresh(batch_task)
+
     # 在后台任务中执行批量批改
     async def run_batch_grading():
         from app.database import SessionLocal
         background_db = SessionLocal()
+        failed_ids = []
+
         try:
+            # 更新任务状态为运行中
+            task = background_db.query(BatchGradingTask).filter(BatchGradingTask.id == batch_task.id).first()
+            if not task:
+                return
+
+            task.status = BatchTaskStatus.RUNNING
+            background_db.commit()
+
             grader = AutoGrader(background_db, user_id=1)
 
+            # 处理每个批改结果
             for result_id in result_ids:
                 try:
                     batch_result = background_db.query(BatchGradingResult).filter(
@@ -1177,6 +1341,8 @@ async def batch_grade_batch_results(
 
                     if not batch_result:
                         logger.warning(f"批量批改结果不存在: {result_id}")
+                        task.failed_count += 1
+                        failed_ids.append(result_id)
                         continue
 
                     # 进行批改
@@ -1189,19 +1355,43 @@ async def batch_grade_batch_results(
                     )
 
                     # 更新批改结果
-                    import json
                     batch_result.total_score = grading_result.get('total_score', 0.0)
                     batch_result.ai_analysis_json = json.dumps(grading_result.get('ai_analysis', {}), ensure_ascii=False)
                     batch_result.improvement_suggestions = grading_result.get('improvement_suggestions')
                     batch_result.confidence_score = grading_result.get('confidence_score')
 
+                    task.completed_count += 1
                     background_db.commit()
                     logger.info(f"批量批改完成: {batch_result.filename} (ID: {result_id}), 总分: {batch_result.total_score}")
 
                 except Exception as e:
                     logger.error(f"批量批改失败: {result_id}", exc_info=True)
                     background_db.rollback()
+                    task.failed_count += 1
+                    failed_ids.append(result_id)
 
+                # 更新失败ID列表
+                task.failed_submission_ids_json = json.dumps(failed_ids, ensure_ascii=False)
+                background_db.commit()
+
+            # 更新任务状态为完成
+            task.status = BatchTaskStatus.COMPLETED
+            task.completed_at = datetime.utcnow()
+            task.failed_submission_ids_json = json.dumps(failed_ids, ensure_ascii=False)
+            background_db.commit()
+
+        except Exception as e:
+            import traceback
+            error_message = str(e)
+            error_trace = traceback.format_exc()
+            logger.error(f"批量批改任务失败 - 任务ID: {batch_task.id}", exc_info=True)
+
+            task = background_db.query(BatchGradingTask).filter(BatchGradingTask.id == batch_task.id).first()
+            if task:
+                task.status = BatchTaskStatus.FAILED
+                task.error_message = error_message
+                task.completed_at = datetime.utcnow()
+                background_db.commit()
         finally:
             background_db.close()
 
@@ -1209,7 +1399,8 @@ async def batch_grade_batch_results(
 
     return {
         "message": f"已开始批量批改 {len(result_ids)} 个文档",
-        "count": len(result_ids)
+        "count": len(result_ids),
+        "task_id": batch_task.id  # 返回任务ID，用于前端查询进度
     }
 
 
@@ -1231,34 +1422,41 @@ async def auto_grade_batch_result(
         )
 
     # 在后台任务中执行批改
+    result_id_capture = result_id
+
     async def run_single_grading():
         from app.database import SessionLocal
+        import json
         background_db = SessionLocal()
         try:
             grader = AutoGrader(background_db, user_id=1)
+            br = background_db.query(BatchGradingResult).filter(
+                BatchGradingResult.id == result_id_capture
+            ).first()
+            if not br:
+                logger.error(f"批量批改结果不存在: {result_id_capture}")
+                return
 
-            # 进行批改
             grading_result = await grader.grade_submission(
                 submission_id=0,
-                file_path=batch_result.file_path,
-                filename=batch_result.filename,
-                student_name=batch_result.student_name or "未知学生",
-                course_name=batch_result.course_name or "未知课程"
+                file_path=br.file_path,
+                filename=br.filename,
+                student_name=br.student_name or "未知学生",
+                course_name=br.course_name or "未知课程"
             )
 
-            # 更新批改结果
-            import json
-            batch_result.total_score = grading_result.get('total_score', 0.0)
-            batch_result.ai_analysis_json = json.dumps(grading_result.get('ai_analysis', {}), ensure_ascii=False)
-            batch_result.improvement_suggestions = grading_result.get('improvement_suggestions')
-            batch_result.confidence_score = grading_result.get('confidence_score')
-            batch_result.updated_at = func.now()
+            br.total_score = grading_result.get('total_score', 0.0)
+            br.ai_analysis_json = json.dumps(grading_result.get('ai_analysis', {}), ensure_ascii=False)
+            br.improvement_suggestions = grading_result.get('improvement_suggestions')
+            br.confidence_score = grading_result.get('confidence_score')
+            br.updated_at = func.now()
 
             background_db.commit()
-            logger.info(f"批量批改结果自动批改完成: {batch_result.filename}")
+            logger.info(f"批量批改结果自动批改完成: {br.filename}")
 
         except Exception as e:
-            logger.error(f"批量批改结果自动批改失败: {result_id}", exc_info=True)
+            logger.error(f"批量批改结果自动批改失败: {result_id_capture}", exc_info=True)
+            background_db.rollback()
         finally:
             background_db.close()
 
@@ -1376,3 +1574,47 @@ async def batch_delete_grading_results(
         "error_count": len(errors),
         "errors": errors if errors else None
     }
+
+
+@router.get("/batch-tasks/{task_id}/batch-results")
+async def get_batch_task_results(
+    task_id: int,
+    db: Session = Depends(get_db)
+):
+    """获取批量任务的批改结果列表"""
+    import json
+    from app.models.batch_task import BatchGradingTask
+    from app.models.grading import BatchGradingResult
+
+    task = db.query(BatchGradingTask).filter(BatchGradingTask.id == task_id).first()
+    if not task:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="批量任务不存在"
+        )
+
+    # 获取任务关联的批改结果ID
+    batch_result_ids = json.loads(task.submission_ids_json) if task.submission_ids_json else []
+
+    if not batch_result_ids:
+        return {"results": []}
+
+    # 查询批改结果
+    batch_results = db.query(BatchGradingResult).filter(
+        BatchGradingResult.id.in_(batch_result_ids)
+    ).all()
+
+    results = []
+    for result in batch_results:
+        results.append({
+            "id": result.id,
+            "filename": result.filename,
+            "student_name": result.student_name,
+            "student_id": result.student_id,
+            "course_name": result.course_name,
+            "total_score": result.total_score,
+            "created_at": result.created_at.isoformat() if result.created_at else None,
+            "is_graded": result.total_score > 0 or result.ai_analysis_json is not None
+        })
+
+    return {"results": results}

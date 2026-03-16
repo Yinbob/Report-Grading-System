@@ -3,7 +3,7 @@ Submission API routes
 """
 import asyncio
 from typing import List, Optional, Dict, Any
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form, BackgroundTasks
 from pydantic import BaseModel
 from sqlalchemy.orm import Session, selectinload
 from datetime import datetime
@@ -11,7 +11,6 @@ from app.database import get_db
 from app.models.assignment import Assignment
 from app.models.submission import Submission, SubmissionVersion
 from app.models.grading import BatchGradingResult
-# 已删除 ClassStudent, AssignmentClass 相关导入
 from app.schemas.submission import SubmissionResponse, SubmissionVersionResponse, MetadataUpdate
 from app.core.file_processor.processor import FileProcessor
 from app.core.metadata_extractor.extractor import MetadataExtractor
@@ -86,7 +85,7 @@ async def submit_assignment(
         new_version = submission.current_version + 1
         file_path = await file_processor.save_file(
             file_content,
-            f"submission_{submission.id}_v{new_version}.docx",
+            file.filename,  # 使用原始文件名，save_file 会自动转换 .doc 为 .docx
             f"submissions/{assignment_id}/{1}"
         )
         
@@ -167,33 +166,36 @@ class BatchUploadResponse(BaseModel):
     success_count: int
     error_count: int
     results: List[Dict[str, Any]]
-    
+    batch_task_id: Optional[int] = None  # 批量批改任务ID，如果有自动批改的话
+
     class Config:
         arbitrary_types_allowed = True
 
 
 @router.post("/batch-upload", response_model=BatchUploadResponse)
 async def batch_upload_submissions(
+    background_tasks: BackgroundTasks,
     files: List[UploadFile] = File(...),
     course_name: Optional[str] = Form(None),
-    auto_grade: bool = Form(True),  # 是否立即批改，默认为True
+    auto_grade: bool = Form(False),  # 默认为False，先上传，后续单独批改
     db: Session = Depends(get_db)
 ):
     """
     批量上传报告文件
-    
-    如果 auto_grade=True，上传后立即进行批改
-    如果 auto_grade=False，只上传文件，不进行批改
+
+    现在分离为两阶段：
+    1. 先全部上传完成，保存到数据库
+    2. 如果 auto_grade=True，创建批量批改任务在后台进行批改
     """
     if not files or len(files) == 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="请至少上传一个文件"
         )
-    
+
     file_processor = FileProcessor()
     metadata_extractor = MetadataExtractor()
-    
+
     # 从评分规则中获取期望的章节类型列表
     from app.models.grading import GradingRule
     if course_name:
@@ -206,18 +208,15 @@ async def batch_upload_submissions(
             GradingRule.is_active == True
         ).all()
     expected_sections = [rule.section_type for rule in grading_rules] if grading_rules else None
-    
-    # 初始化批改器
-    from app.core.auto_grading.grader import AutoGrader
-    grader = AutoGrader(db, user_id=1)
-    
+
     results = []
     success_count = 0
     error_count = 0
-    
+    uploaded_batch_result_ids = []  # 保存上传成功的批改结果ID
+
     import tempfile
     import os
-    
+
     # 使用信号量限制并发数，避免并发过高导致429错误，同时提升性能
     async with _batch_upload_semaphore:
         for file in files:
@@ -227,25 +226,25 @@ async def batch_upload_submissions(
                 "message": "",
                 "grading_result": None
             }
-            
+
             temp_file_path = None
             try:
                 # 读取文件内容
                 file_content = await file.read()
                 file_size = len(file_content)
-                
+
                 # 验证文件大小
                 if file_size > 10 * 1024 * 1024:  # 10MB
                     result["message"] = "文件大小超过10MB"
                     error_count += 1
                     results.append(result)
                     continue
-                
+
                 # 从文件名提取学生信息（仅用于显示，不创建账号）
                 filename_metadata = metadata_extractor.extract_from_filename(file.filename)
                 student_name = filename_metadata.get('student_name', '未知学生')
                 extracted_course_name = filename_metadata.get('course_name') or course_name or '未知课程'
-                
+
                 # 保存到临时文件（处理文件名中的路径分隔符）
                 import re
                 # 清理文件名，移除路径分隔符和其他非法字符
@@ -253,12 +252,12 @@ async def batch_upload_submissions(
                 # 如果文件名包含路径，只取最后一部分
                 if '/' in safe_filename or '\\' in safe_filename:
                     safe_filename = os.path.basename(safe_filename)
-                
+
                 temp_dir = tempfile.gettempdir()
                 temp_file_path = os.path.join(temp_dir, f"batch_upload_{1}_{safe_filename}")
                 with open(temp_file_path, 'wb') as f:
                     f.write(file_content)
-                
+
                 # 保存文件（用于后续查看和手动批改）
                 import uuid
                 from datetime import datetime
@@ -268,28 +267,17 @@ async def batch_upload_submissions(
                     safe_filename,
                     f"batch_grading/{1}"
                 )
-                
-                # 提取元数据
+
+                # 提取元数据（使用转换后的文件）
                 import json
                 metadata = await metadata_extractor.extract_all_metadata(
-                    temp_file_path,
+                    saved_file_path,  # 使用转换后的 .docx 文件
                     file.filename,
                     expected_sections=expected_sections,
                     process_images=False
                 )
-                
-                grading_result = None
-                if auto_grade:
-                    # 进行批改
-                    grading_result = await grader.grade_submission(
-                        submission_id=0,  # 不使用submission_id
-                        file_path=temp_file_path,
-                        filename=file.filename,
-                        student_name=student_name,
-                        course_name=extracted_course_name
-                    )
-                
-                # 保存批改结果到数据库
+
+                # 保存批改结果到数据库（初始状态为未批改）
                 batch_result = BatchGradingResult(
                     filename=file.filename,
                     file_path=saved_file_path,
@@ -298,28 +286,28 @@ async def batch_upload_submissions(
                     student_id=filename_metadata.get('student_id'),
                     course_name=extracted_course_name,
                     grader_id=1,
-                    total_score=grading_result.get('total_score', 0.0) if grading_result else 0.0,
-                    overall_comment=None,  # 初始为空，手动批改时可填写
-                    ai_analysis_json=json.dumps(grading_result.get('ai_analysis', {}), ensure_ascii=False) if grading_result else None,
-                    improvement_suggestions=grading_result.get('improvement_suggestions') if grading_result else None,
-                    confidence_score=grading_result.get('confidence_score') if grading_result else None,
+                    total_score=0.0,  # 初始为0
+                    overall_comment=None,
+                    ai_analysis_json=None,  # 初始为空
+                    improvement_suggestions=None,  # 初始为空
+                    confidence_score=None,  # 初始为空
                     metadata_json=json.dumps(metadata, ensure_ascii=False)
                 )
                 db.add(batch_result)
                 db.commit()
                 db.refresh(batch_result)
-                
+
                 result["success"] = True
-                result["message"] = "批改完成" if auto_grade else "上传完成"
-                result["grading_result"] = grading_result
-                result["batch_result_id"] = batch_result.id  # 返回ID，用于后续查看和编辑
+                result["message"] = "上传完成"
+                result["batch_result_id"] = batch_result.id
                 success_count += 1
-                
+                uploaded_batch_result_ids.append(batch_result.id)
+
             except Exception as e:
                 logger.error(f"处理文件失败: {file.filename}", exc_info=True)
-                result["message"] = f"批改失败: {str(e)}"
+                result["message"] = f"上传失败: {str(e)}"
                 error_count += 1
-            
+
             finally:
                 # 清理临时文件
                 if temp_file_path and os.path.exists(temp_file_path):
@@ -327,13 +315,103 @@ async def batch_upload_submissions(
                         os.remove(temp_file_path)
                     except Exception as e:
                         logger.warning(f"删除临时文件失败: {temp_file_path}", exc_info=True)
-                
+
                 results.append(result)
-    
+
+    # 如果设置了自动批改且有上传成功的文件，创建批量批改任务
+    batch_task_id = None
+    if auto_grade and uploaded_batch_result_ids:
+        from app.models.batch_task import BatchGradingTask, BatchTaskStatus
+        import json as json_module
+        from datetime import datetime
+
+        # 创建批量批改任务
+        batch_task = BatchGradingTask(
+            user_id=1,
+            task_type="batch_upload_auto_grade",
+            total_count=len(uploaded_batch_result_ids),
+            completed_count=0,
+            failed_count=0,
+            status=BatchTaskStatus.PENDING,
+            submission_ids_json=json_module.dumps(uploaded_batch_result_ids, ensure_ascii=False),  # 这里存储的是batch_result_ids
+            failed_submission_ids_json=json_module.dumps([], ensure_ascii=False)
+        )
+        db.add(batch_task)
+        db.commit()
+        db.refresh(batch_task)
+        batch_task_id = batch_task.id
+
+        # 在后台启动批量批改任务
+        async def run_batch_grading_task():
+            from app.database import SessionLocal
+            from app.core.auto_grading.grader import AutoGrader
+            background_db = SessionLocal()
+            try:
+                # 更新任务状态为运行中
+                task = background_db.query(BatchGradingTask).filter(BatchGradingTask.id == batch_task.id).first()
+                if not task:
+                    return
+                task.status = BatchTaskStatus.RUNNING
+                background_db.commit()
+
+                grader = AutoGrader(background_db, user_id=1)
+
+                # 处理每个批改结果
+                for batch_result_id in uploaded_batch_result_ids:
+                    try:
+                        batch_result = background_db.query(BatchGradingResult).filter(
+                            BatchGradingResult.id == batch_result_id
+                        ).first()
+
+                        if not batch_result:
+                            task.failed_count += 1
+                            continue
+
+                        # 进行批改
+                        grading_result = await grader.grade_submission(
+                            submission_id=0,
+                            file_path=batch_result.file_path,
+                            filename=batch_result.filename,
+                            student_name=batch_result.student_name or "未知学生",
+                            course_name=batch_result.course_name or "未知课程"
+                        )
+
+                        # 更新批改结果
+                        batch_result.total_score = grading_result.get('total_score', 0.0)
+                        batch_result.ai_analysis_json = json_module.dumps(grading_result.get('ai_analysis', {}), ensure_ascii=False)
+                        batch_result.improvement_suggestions = grading_result.get('improvement_suggestions')
+                        batch_result.confidence_score = grading_result.get('confidence_score')
+
+                        task.completed_count += 1
+                        background_db.commit()
+
+                        logger.info(f"批量批改完成: {batch_result.filename} (ID: {batch_result_id}), 总分: {batch_result.total_score}")
+
+                    except Exception as e:
+                        logger.error(f"批量批改失败: {batch_result_id}", exc_info=True)
+                        task.failed_count += 1
+                        background_db.rollback()
+
+                # 更新任务状态为完成
+                task.status = BatchTaskStatus.COMPLETED
+                task.completed_at = datetime.utcnow()
+                background_db.commit()
+
+            except Exception as e:
+                logger.error(f"批量批改任务失败 - 任务ID: {batch_task.id}", exc_info=True)
+                if 'task' in locals():
+                    task.status = BatchTaskStatus.FAILED
+                    background_db.commit()
+            finally:
+                background_db.close()
+
+        background_tasks.add_task(run_batch_grading_task)
+
     return BatchUploadResponse(
         success_count=success_count,
         error_count=error_count,
-        results=results
+        results=results,
+        batch_task_id=batch_task_id  # 返回批量任务ID，用于前端查询进度
     )
 
 
@@ -355,8 +433,6 @@ async def get_submission(
         )
     
     # Check access
-    # 已移除访问控制
-    
     return submission
 
 
@@ -372,9 +448,6 @@ async def get_submission_versions(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Submission not found"
         )
-    
-    # Check access
-    # 已移除访问控制
     
     return submission.versions
 
@@ -392,7 +465,6 @@ async def get_submissions(
         selectinload(Submission.grading_result)
     )
     
-    # 已移除角色检查，支持按 student_id 过滤
     if student_id:
         query = query.filter(Submission.student_id == student_id)
     
@@ -418,15 +490,12 @@ async def update_version_metadata(
             detail="Submission version not found"
         )
     
-    # Check if teacher has access to this submission
     submission = version.submission
     if not submission:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Submission not found"
         )
-    
-    # 已删除班级功能，不再进行权限检查
     
     # Load existing metadata
     import json
@@ -474,8 +543,6 @@ async def get_version_metadata(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Submission not found"
         )
-    
-    # 已删除班级功能，不再进行权限检查
     
     import json
     metadata = {}

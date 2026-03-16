@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react'
-import { Card, Form, Input, Button, Select, InputNumber, Switch, message, Space, Alert, Descriptions, Tag, Table, Modal, Popconfirm } from 'antd'
+import { Card, Form, Input, Button, Select, InputNumber, Switch, message, Space, Alert, Descriptions, Tag, Table, Modal, Popconfirm, AutoComplete } from 'antd'
 import { SaveOutlined, ApiOutlined, DeleteOutlined, ReloadOutlined, PlusOutlined, CheckOutlined } from '@ant-design/icons'
-import api from '../../services/api'
+import api, { getErrorMessage } from '../../services/api'
 
 const { Option } = Select
 const { TextArea } = Input
@@ -33,6 +33,22 @@ const PROVIDER_PRESETS = {
     models: [],
     provider_name: '自定义'
   }
+}
+
+const PROVIDER_OPTIONS = [
+  { value: 'DeepSeek', label: 'DeepSeek（推荐）' },
+  { value: 'OpenAI', label: 'OpenAI' },
+  { value: '智谱AI', label: '智谱AI (GLM)' },
+  { value: '阿里云通义千问', label: '阿里云通义千问' },
+  { value: '自定义', label: '自定义' }
+]
+
+const getProviderKeyByDisplayName = (name) => {
+  if (!name) return 'Custom'
+  const key = Object.keys(PROVIDER_PRESETS).find(
+    k => PROVIDER_PRESETS[k].provider_name === name
+  )
+  return key || 'Custom'
 }
 
 const LLMConfig = () => {
@@ -71,7 +87,7 @@ const LLMConfig = () => {
         setConfigs([])
         setActiveConfig(null)
       } else {
-        message.error('加载配置失败：' + (error.response?.data?.detail || '未知错误'))
+        message.error('加载配置失败：' + getErrorMessage(error))
       }
     }
   }
@@ -87,7 +103,7 @@ const LLMConfig = () => {
       provider_name: config.provider_name,
       is_active: config.is_active
     })
-    setSelectedProvider(config.provider_name || 'DeepSeek')
+    setSelectedProvider(getProviderKeyByDisplayName(config.provider_name) || 'DeepSeek')
   }
 
   const setDefaultValues = () => {
@@ -100,16 +116,6 @@ const LLMConfig = () => {
       timeout: 60,
       max_retries: 3,
       is_active: true
-    })
-  }
-
-  const handleProviderChange = (provider) => {
-    setSelectedProvider(provider)
-    const preset = PROVIDER_PRESETS[provider]
-    form.setFieldsValue({
-      provider_name: preset.provider_name,
-      api_base: preset.api_base,
-      model: preset.models[0] || ''
     })
   }
 
@@ -144,7 +150,7 @@ const LLMConfig = () => {
       if (error.errorFields) {
         message.error('请先填写必填项')
       } else {
-        message.error('测试失败：' + (error.response?.data?.message || error.response?.data?.detail || '未知错误'))
+        message.error('测试失败：' + (error.response?.data?.message || getErrorMessage(error)))
       }
     } finally {
       setTesting(false)
@@ -189,7 +195,7 @@ const LLMConfig = () => {
       form.resetFields()
       await loadConfigs()
     } catch (error) {
-      message.error('保存失败：' + (error.response?.data?.detail || '未知错误'))
+      message.error('保存失败：' + getErrorMessage(error))
     } finally {
       setLoading(false)
     }
@@ -201,7 +207,7 @@ const LLMConfig = () => {
       message.success('配置已删除')
       await loadConfigs()
     } catch (error) {
-      message.error('删除失败：' + (error.response?.data?.detail || '未知错误'))
+      message.error('删除失败：' + getErrorMessage(error))
     }
   }
 
@@ -211,7 +217,7 @@ const LLMConfig = () => {
       message.success('配置已激活')
       await loadConfigs()
     } catch (error) {
-      message.error('激活失败：' + (error.response?.data?.detail || '未知错误'))
+      message.error('激活失败：' + getErrorMessage(error))
     }
   }
 
@@ -377,19 +383,33 @@ const LLMConfig = () => {
           <Form.Item
             label="模型提供商"
             name="provider_name"
-            rules={[{ required: true, message: '请选择提供商' }]}
+            rules={[{ required: true, message: '请选择或输入提供商' }]}
           >
-            <Select
-              value={selectedProvider}
-              onChange={handleProviderChange}
-              placeholder="选择模型提供商"
-            >
-              <Option value="DeepSeek">DeepSeek（推荐）</Option>
-              <Option value="OpenAI">OpenAI</Option>
-              <Option value="ZhipuAI">智谱AI (GLM)</Option>
-              <Option value="Alibaba">阿里云通义千问</Option>
-              <Option value="Custom">自定义</Option>
-            </Select>
+            <AutoComplete
+              options={PROVIDER_OPTIONS}
+              placeholder="选择或输入模型提供商"
+              filterOption={(inputValue, option) =>
+                (option?.label ?? '').toString().toLowerCase().includes(inputValue.toLowerCase())
+              }
+              onSelect={(value) => {
+                const key = getProviderKeyByDisplayName(value)
+                setSelectedProvider(key)
+                const preset = PROVIDER_PRESETS[key]
+                if (preset) {
+                  form.setFieldsValue({
+                    provider_name: preset.provider_name,
+                    api_base: preset.api_base,
+                    model: preset.models[0] || ''
+                  })
+                } else {
+                  form.setFieldsValue({ provider_name: value })
+                }
+              }}
+              onChange={(value) => {
+                const key = getProviderKeyByDisplayName(value)
+                setSelectedProvider(key || 'Custom')
+              }}
+            />
           </Form.Item>
 
           <Form.Item
@@ -417,17 +437,15 @@ const LLMConfig = () => {
             label="模型名称"
             name="model"
             rules={[{ required: true, message: '请输入模型名称' }]}
-            extra="要使用的具体模型名称"
+            extra="可从列表选择或直接输入模型名称"
           >
-            {selectedProvider === 'Custom' ? (
-              <Input placeholder="例如：gpt-4, deepseek-chat" />
-            ) : (
-              <Select placeholder="选择模型">
-                {getModelOptions().map(model => (
-                  <Option key={model} value={model}>{model}</Option>
-                ))}
-              </Select>
-            )}
+            <AutoComplete
+              options={getModelOptions().map(m => ({ value: m, label: m }))}
+              placeholder="选择或输入模型名称，如 deepseek-chat、gpt-4"
+              filterOption={(inputValue, option) =>
+                (option?.value ?? '').toString().toLowerCase().includes(inputValue.toLowerCase())
+              }
+            />
           </Form.Item>
 
           <Form.Item

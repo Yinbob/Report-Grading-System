@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { Card, Row, Col, Form, InputNumber, Input, Button, Collapse, message, Space, Tag, Descriptions, Alert, Divider } from 'antd'
 import { ArrowLeftOutlined, SaveOutlined } from '@ant-design/icons'
-import api from '../../services/api'
+import api, { getErrorMessage } from '../../services/api'
 
 const { Panel } = Collapse
 const { TextArea } = Input
@@ -124,7 +124,7 @@ const BatchGradingWorkspace = () => {
         message.error('批改结果不存在')
         navigate('/teacher/grading')
       } else {
-        message.error('加载失败：' + (error.response?.data?.detail || error.message))
+        message.error('加载失败：' + getErrorMessage(error))
       }
     } finally {
       setLoading(false)
@@ -161,7 +161,7 @@ const BatchGradingWorkspace = () => {
       loadData()
     } catch (error) {
       console.error('保存失败:', error)
-      message.error('保存失败：' + (error.response?.data?.detail || error.message))
+      message.error('保存失败：' + getErrorMessage(error))
     }
   }
 
@@ -290,7 +290,54 @@ const BatchGradingWorkspace = () => {
           )}
         </Card>
 
-        {aiAnalysis && aiAnalysis.sections && (
+        {aiAnalysis && aiAnalysis.matched_sections && (
+          <Card title="文档章节内容（大模型智能匹配）" style={{ marginTop: 16 }}>
+            <Collapse>
+              {Object.keys(aiAnalysis.matched_sections).map(docSectionName => {
+                const content = aiAnalysis.matched_sections[docSectionName]
+                // 查找这个文档章节对应的规则章节（用于显示规则信息）
+                const ruleSection = aiAnalysis.section_mapping ?
+                  aiAnalysis.section_mapping[docSectionName] : null
+                const rule = ruleSection ? gradingRules.find(r => r.section_type === ruleSection) : null
+                // 查找对应的评分结果
+                const gradingResult = ruleSection && aiAnalysis.sections ? aiAnalysis.sections[ruleSection] : null
+
+                return (
+                  <Panel
+                    key={docSectionName}
+                    header={
+                      <Space>
+                        <span>{docSectionName}</span>
+                        {rule && <span style={{color: '#666'}}>→ {rule.name}</span>}
+                        {gradingResult && (
+                          <Tag color={gradingResult.score_deduction > 0 ? 'orange' : 'green'}>
+                            扣分: {gradingResult.score_deduction || 0}
+                          </Tag>
+                        )}
+                      </Space>
+                    }
+                  >
+                    <div>
+                      <div style={{marginBottom: 12, padding: 12, backgroundColor: '#f5f5f5', borderRadius: 4}}>
+                        <p style={{margin: 0, whiteSpace: 'pre-wrap', fontSize: '14px', lineHeight: '1.6'}}>
+                          {content || '暂无内容'}
+                        </p>
+                      </div>
+                      {gradingResult && (
+                        <div>
+                          <p><strong>扣分原因：</strong>{gradingResult.reason || '无'}</p>
+                          <p><strong>改进建议：</strong>{gradingResult.suggestion || '无'}</p>
+                        </div>
+                      )}
+                    </div>
+                  </Panel>
+                )
+              })}
+            </Collapse>
+          </Card>
+        )}
+
+        {aiAnalysis && aiAnalysis.sections && !aiAnalysis.matched_sections && (
           <Card title="AI批改建议" style={{ marginTop: 16 }}>
             <Collapse>
               {Object.keys(aiAnalysis.sections).map(sectionType => {

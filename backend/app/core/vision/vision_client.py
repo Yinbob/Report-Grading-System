@@ -2,6 +2,7 @@
 视觉大模型客户端
 用于处理图片并生成文字描述
 """
+import asyncio
 import base64
 import httpx
 from typing import Optional, Dict
@@ -30,6 +31,7 @@ class VisionClient:
         self.api_base = api_base or settings.LLM_API_BASE
         self.model = model or getattr(settings, 'VISION_MODEL', 'gpt-4-vision-preview')
         self.timeout = timeout or 60
+        self.max_retries = getattr(settings, 'LLM_MAX_RETRIES', 3)
     
     def _image_to_base64(self, image_path: str) -> str:
         """
@@ -138,11 +140,21 @@ class VisionClient:
                 "Authorization": auth_header
             }
             
-            # 构建URL
+            # 构建URL（与主 LLM 客户端一致：按厂商补全 /v1 或 /v4）
             if is_full_url:
                 url = self.api_base
             else:
-                url = f"{self.api_base.rstrip('/')}/chat/completions"
+                api_base_clean = self.api_base.rstrip('/')
+                import re
+                version_match = re.search(r'/v(\d+)', api_base_clean)
+                if version_match:
+                    url = f"{api_base_clean}/chat/completions"
+                elif "bigmodel.cn" in api_base_lower or "zhipu" in api_base_lower:
+                    url = f"{api_base_clean}/v4/chat/completions"
+                elif "dashscope" in api_base_lower or "qianwen" in api_base_lower:
+                    url = f"{api_base_clean}/v1/chat/completions"
+                else:
+                    url = f"{api_base_clean}/v1/chat/completions"
             
             data = {
                 "model": self.model,
@@ -151,20 +163,28 @@ class VisionClient:
                 "temperature": 0.3
             }
             
-            # 发送请求
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.post(url, json=data, headers=headers)
-                response.raise_for_status()
-                result = response.json()
-                
-                # 提取描述文本
-                if "choices" in result and len(result["choices"]) > 0:
-                    description = result["choices"][0]["message"]["content"]
-                    logger.debug(f"成功处理图片: {Path(image_path).name}, 描述长度: {len(description)}")
-                    return description
-                else:
-                    logger.warning(f"API响应格式异常: {result}")
+            for attempt in range(self.max_retries):
+                try:
+                    async with httpx.AsyncClient(timeout=self.timeout) as client:
+                        response = await client.post(url, json=data, headers=headers)
+                        response.raise_for_status()
+                        result = response.json()
+                    if not isinstance(result, dict) or "choices" not in result or not result["choices"]:
+                        logger.warning(f"API响应格式异常: {result}")
+                        return f"[图片: {Path(image_path).name}]"
+                    msg = result["choices"][0].get("message")
+                    content = msg.get("content") if isinstance(msg, dict) else None
+                    if content:
+                        logger.debug(f"成功处理图片: {Path(image_path).name}, 描述长度: {len(content)}")
+                        return (content or "").strip() or f"[图片: {Path(image_path).name}]"
                     return f"[图片: {Path(image_path).name}]"
+                except Exception as e:
+                    logger.warning(f"视觉API调用失败 (尝试 {attempt + 1}/{self.max_retries}): {e}")
+                    if attempt < self.max_retries - 1:
+                        await asyncio.sleep(1 * (attempt + 1))
+                    else:
+                        logger.error(f"处理图片失败: {image_path}", exc_info=True)
+                        return f"[图片: {Path(image_path).name} - 处理失败]"
                     
         except Exception as e:
             logger.error(f"处理图片失败: {image_path}", exc_info=True)

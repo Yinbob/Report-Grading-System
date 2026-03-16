@@ -25,6 +25,5 @@ class Assignment(Base):
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
     
     # Relationships
-    # 已删除 AssignmentClass 关系
     submissions = relationship("Submission", back_populates="assignment")
 

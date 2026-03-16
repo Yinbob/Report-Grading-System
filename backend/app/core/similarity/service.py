@@ -19,6 +19,7 @@ class SimilarityService:
     def __init__(self, db: Session):
         self.db = db
         self.file_processor = FileProcessor()
+        self.progress_callback = None  # 进度回调函数
     
     def calculate_similarity(self, text1: str, text2: str) -> float:
         """
@@ -221,38 +222,41 @@ class SimilarityService:
     ) -> Dict[str, Any]:
         """
         Check similarity of a submission against other submissions
-        
+
         Args:
             submission_version_id: ID of the submission version to check
-            check_scope: Scope of checking - "assignment" (same assignment), 
+            check_scope: Scope of checking - "assignment" (same assignment),
                         "course" (same course), or "all" (all submissions)
-        
+
         Returns:
             Dictionary containing similarity results
         """
+        # Report progress: Starting initialization
+        if self.progress_callback:
+            self.progress_callback(0, "初始化查重任务...")
+
         # Get the submission version
         version = self.db.query(SubmissionVersion).filter(
             SubmissionVersion.id == submission_version_id
         ).first()
-        
+
         if not version:
             raise ValueError(f"Submission version {submission_version_id} not found")
-        
+
         submission = version.submission
         if not submission:
             raise ValueError(f"Submission not found for version {submission_version_id}")
-        
+
+        # Report progress: File parsing
+        if self.progress_callback:
+            self.progress_callback(15, "解析当前提交文件...")
+
         # Extract text from current submission
         try:
             # 使用安全的文件读取方法，包含路径验证和存在性检查
             content = safe_read_file(version.file_path)
-            
-            if version.file_name.endswith('.docx'):
-                current_text = self.file_processor.parse_docx_content(content, start_from_page=5)
-            elif version.file_name.endswith('.doc'):
-                current_text = self.file_processor.parse_doc_content(content, start_from_page=5)
-            else:
-                raise ValueError(f"不支持的文件格式: {version.file_name}，仅支持.doc和.docx文件")
+
+            current_text = self.file_processor.parse_file_content(content, version.file_name, start_from_page=5)
         except FileProcessingException as e:
             logger.error(f"文件处理失败 - 提交版本ID: {submission_version_id}, 错误: {str(e)}")
             raise ValueError(f"文件读取失败: {str(e)}")
@@ -262,45 +266,55 @@ class SimilarityService:
         except Exception as e:
             logger.error(f"解析提交文件失败 - 提交版本ID: {submission_version_id}, 错误: {str(e)}", exc_info=True)
             raise ValueError(f"解析文件失败: {str(e)}")
-        
+
         # Get comparison submissions based on scope
         comparison_versions = self._get_comparison_versions(submission, check_scope)
-        
+
         if not comparison_versions:
+            if self.progress_callback:
+                self.progress_callback(100, "查重完成，没有可对比的文档")
             return {
                 "submission_version_id": submission_version_id,
                 "check_scope": check_scope,
                 "total_compared": 0,
                 "results": []
             }
-        
+
         # Calculate similarity with each comparison submission
         results = []
-        for comp_version in comparison_versions:
+        total_comparisons = len(comparison_versions)
+
+        # Progress tracking for comparison phase (20-90%)
+        progress_base = 20
+        progress_range = 70
+
+        for i, comp_version in enumerate(comparison_versions):
             # Skip comparing with itself
             if comp_version.id == submission_version_id:
                 continue
             
             try:
+                # Report progress for each comparison
+                progress = progress_base + int((i / total_comparisons) * progress_range)
+                if self.progress_callback:
+                    self.progress_callback(
+                        progress,
+                        f"对比文档 {i+1}/{total_comparisons}..."
+                    )
+
                 # Extract text from comparison submission - 使用安全的文件读取方法
                 comp_content = safe_read_file(comp_version.file_path)
-                
-                if comp_version.file_name.endswith('.docx'):
-                    comp_text = self.file_processor.parse_docx_content(comp_content, start_from_page=5)
-                elif comp_version.file_name.endswith('.doc'):
-                    comp_text = self.file_processor.parse_doc_content(comp_content, start_from_page=5)
-                else:
-                    continue
-                
+
+                comp_text = self.file_processor.parse_file_content(comp_content, comp_version.file_name, start_from_page=5)
+
                 # Calculate similarity
                 similarity = self.calculate_similarity(current_text, comp_text)
-                
+
                 # Find similar segments
                 similar_segments = self.find_similar_segments(current_text, comp_text)
                 
                 # Get submission info
                 comp_submission = comp_version.submission
-                # 已移除 student 关系，通过 student_id 查询用户信息
                 comp_student = None
                 if comp_submission and comp_submission.student_id:
                     from app.models.user import User
@@ -441,8 +455,17 @@ class SimilarityService:
             teacher_docs = self.db.query(TeacherDocument).all()
 
         # Check against other batch results
-        for other_result in other_batch_results:
+        total_batch_results = len(other_batch_results)
+        for i, other_result in enumerate(other_batch_results):
             try:
+                # Report progress for batch results comparison
+                progress = 20 + int((i / (total_batch_results + len(teacher_docs))) * 70)
+                if self.progress_callback:
+                    self.progress_callback(
+                        progress,
+                        f"对比批量结果 {i+1}/{total_batch_results}..."
+                    )
+
                 text2 = self.file_processor.extract_text_from_document(other_result.file_path, start_from_page=1)
                 similarity = self.calculate_similarity(text1, text2)
 
@@ -463,8 +486,17 @@ class SimilarityService:
                 total_docs_checked += 1
 
         # Check against teacher documents
-        for teacher_doc in teacher_docs:
+        total_teacher_docs = len(teacher_docs)
+        for i, teacher_doc in enumerate(teacher_docs):
             try:
+                # Report progress for teacher documents comparison
+                progress = 20 + int(((total_batch_results + i) / (total_batch_results + total_teacher_docs)) * 70)
+                if self.progress_callback:
+                    self.progress_callback(
+                        progress,
+                        f"对比教师文档 {i+1}/{total_teacher_docs}..."
+                    )
+
                 text2 = self.file_processor.extract_text_from_document(teacher_doc.file_path, start_from_page=1)
                 similarity = self.calculate_similarity(text1, text2)
 

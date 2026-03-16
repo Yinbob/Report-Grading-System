@@ -18,7 +18,6 @@ class AssignmentBase(BaseModel):
 
 class AssignmentCreate(AssignmentBase):
     """Assignment creation schema"""
-    # 已删除 class_ids 字段
     template_file: Optional[str] = None
 
 
@@ -33,8 +32,6 @@ class AssignmentUpdate(BaseModel):
 class AssignmentResponse(AssignmentBase):
     """Assignment response schema"""
     id: int
-    is_published: bool
-    created_by: int
     created_at: datetime
     updated_at: Optional[datetime] = None
     submission_count: Optional[int] = None

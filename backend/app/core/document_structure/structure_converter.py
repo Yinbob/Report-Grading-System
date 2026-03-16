@@ -22,24 +22,80 @@ class DocumentStructureConverter:
     def __init__(self):
         self.file_processor = FileProcessor()
     
-    async def _extract_report_title_from_filename(self, filename: str) -> Optional[str]:
+    def _extract_report_title_from_filename(self, filename: str) -> Optional[str]:
         """
-        从文件名中提取报告标题，使用大模型
-        
+        从文件名中提取报告题目
+
         Args:
             filename: 文件名
-            
+
         Returns:
-            报告标题，如果无法提取则返回None
+            报告题目，如果无法提取则返回空字符串
         """
         try:
             from app.core.metadata_extractor.extractor import MetadataExtractor
             extractor = MetadataExtractor()
-            metadata = await extractor.extract_from_filename(filename)
-            return metadata.get('assignment_title')
+            metadata = extractor.extract_from_filename(filename)
+            return metadata.get('assignment_title', '')
         except Exception as e:
-            logger.debug(f"使用大模型提取报告标题失败: {str(e)}")
-            return None
+            logger.debug(f"使用规则提取报告标题失败: {str(e)}")
+            return ''
+
+    def _is_report_title_match(self, paragraph_text: str, report_title: str) -> bool:
+        """
+        检查段落文本是否包含报告题目（标准化匹配）
+
+        Args:
+            paragraph_text: 段落文本
+            report_title: 报告题目
+
+        Returns:
+            是否匹配
+        """
+        if not report_title or not paragraph_text:
+            return False
+
+        def normalize_text(text: str) -> str:
+            """标准化文本用于匹配（去除空格、标点）"""
+            text = re.sub(r'\s+', '', text)
+            text = re.sub(r'[：:、，,。.（）()【】\[\]《》]', '', text)
+            return text.lower()
+
+        normalized_title = normalize_text(report_title)
+        normalized_text = normalize_text(paragraph_text)
+
+        # 完全匹配
+        if normalized_title in normalized_text:
+            return True
+
+        # 部分匹配（如果报告名称较长，尝试匹配一部分）
+        if len(normalized_title) > 5:
+            # 尝试匹配报告名称的前半部分或后半部分
+            half_len = len(normalized_title) // 2
+            title_part1 = normalized_title[:half_len]
+            title_part2 = normalized_title[half_len:]
+
+            if title_part1 in normalized_text or title_part2 in normalized_text:
+                return True
+
+        return False
+        """
+        从文件名中提取报告标题，使用规则提取
+
+        Args:
+            filename: 文件名
+
+        Returns:
+            报告标题，如果无法提取则返回空字符串
+        """
+        try:
+            from app.core.metadata_extractor.extractor import MetadataExtractor
+            extractor = MetadataExtractor()
+            metadata = extractor.extract_from_filename(filename)
+            return metadata.get('assignment_title', '')
+        except Exception as e:
+            logger.debug(f"使用规则提取报告标题失败: {str(e)}")
+            return ''
     
     def _find_report_title_in_document(self, doc: Document, report_title: str) -> Optional[int]:
         def normalize_text(text: str) -> str:
@@ -184,141 +240,129 @@ class DocumentStructureConverter:
         
         return format_info
     
-    def _detect_section_level(self, text: str) -> Optional[int]:
+    def _detect_section_level(self, text: str, expected_sections: Optional[List[str]] = None) -> Optional[int]:
         """
-        检测章节层级（1-5级）
-        
-        规则：
-        - 一级标题：一、二、三（中文数字+顿号）
-        - 二级标题：1.、2.、3.（数字+点）或其他子标题格式
-        
+        检测章节层级（简化版本）- 主要用于区分主章节和子章节
+
+        策略：
+        - 主要通过文本长度和格式特征来判断层级
+        - 对于匹配到期望章节的文本，优先认为是主要章节
+        - 让LLM进行更精确的语义匹配和层级判断
+
         Args:
             text: 段落文本
-            
+            expected_sections: 期望章节列表（用于辅助判断）
+
         Returns:
             章节层级（1-5），如果不是章节标题则返回None
         """
         text = text.strip()
-        if not text or len(text) > 100:
+        if not text or len(text) > 150:
             return None
-        
-        # 排除模式
-        exclude_patterns = [
-            r'^研究生课程考核',
-            r'^论文\(作业\)基本内容',
-            r'^\([一二三四五六七八九十]+\)',
-            r'^评阅人',
-            r'^提交时间',
-            r'^学号',
-            r'^姓名',
-        ]
-        for pattern in exclude_patterns:
-            if re.match(pattern, text):
-                return None
-        
-        # 一级标题：中文数字+顿号（一、二、三、四、五、六、七、八、九、十）
-        # 这是大章节标题
-        level1_patterns = [
-            r'^第[一二三四五六七八九十]+章',
-            r'^第[一二三四五六七八九十]+部分',
-            r'^[一二三四五六七八九十]+[、．]',  # 一、二、三、
-        ]
-        for pattern in level1_patterns:
-            if re.match(pattern, text):
-                return 1
-        
-        # 二级标题：数字+点（1.、2.、3.）或其他多级编号
-        # 这些是大章节下的小标题，不是大章节
-        level2_patterns = [
-            r'^\d+\.\d+[\.、\s]',  # 1.1、1.2
-            r'^\d+[\.、]\d+[\.、\s]',  # 1.1、1.2
-            r'^\d+[\.、\s]',  # 1.、2.、3. （注意：这是二级标题，不是一级）
-        ]
-        for pattern in level2_patterns:
-            if re.match(pattern, text):
-                return 2
-        
-        # 三级：1.1.1 或 1.1.1.
-        level3_patterns = [
-            r'^\d+\.\d+\.\d+[\.、\s]',
-        ]
-        for pattern in level3_patterns:
-            if re.match(pattern, text):
-                return 3
-        
-        # 四级：1.1.1.1
-        level4_patterns = [
-            r'^\d+\.\d+\.\d+\.\d+[\.、\s]',
-        ]
-        for pattern in level4_patterns:
-            if re.match(pattern, text):
-                return 4
-        
-        # 根据格式特征判断（字体大小、加粗等）
+
+        # 基于期望章节的匹配度来判断重要性
+        if expected_sections:
+            def normalize_text(t: str) -> str:
+                t = re.sub(r'\s+', '', t)
+                t = re.sub(r'[：:、，,。.（）()【】\[\]《》]', '', t)
+                return t.lower()
+
+            normalized_text = normalize_text(text)
+
+            # 检查是否匹配期望章节
+            for expected in expected_sections:
+                normalized_expected = normalize_text(expected)
+                if (normalized_expected in normalized_text or
+                    normalized_text in normalized_expected):
+                    return 1  # 匹配期望章节，认为是主要章节
+
+        # 基于文本特征的层级判断
+        # 较短的文本通常是主要章节
+        if len(text) <= 50:
+            return 1
+
+        # 包含编号模式的可能是章节标题
+        if re.match(r'^\d+[\.、]', text) or re.match(r'^第[一二三四五六七八九十\d]+', text):
+            return 1
+
+        # 中等长度的文本，如果不以句子结尾，可能是章节标题
+        if len(text) <= 80 and not text.endswith('。') and not text.endswith('.'):
+            return 1
+
         return None
     
     def _is_section_header(self, para, format_info: Dict, expected_sections: Optional[List[str]] = None) -> bool:
         """
-        判断段落是否是章节标题（改进版）
-        根据期望章节列表或默认列表进行识别
-        
+        判断段落是否可能是章节标题（基于期望章节名称的宽松匹配）
+        使用从评分规则中获取的期望章节名称进行匹配，交给LLM进行智能匹配
+
+        识别策略：
+        1. 长度限制：较短文本（<100字符）
+        2. 期望章节匹配：与评分规则中的章节名称进行宽松匹配
+        3. 格式特征：特殊格式（加粗等）作为辅助判断
+        4. 短文本特征：短文本且不以句子结尾
+
         Args:
             para: 段落对象
             format_info: 格式信息
-            expected_sections: 期望的章节列表（从评分规则中获取），如果为None则使用默认列表
-            
+            expected_sections: 期望章节列表（从评分规则中获取）
+
         Returns:
-            是否是章节标题
+            是否可能是章节标题
         """
         text = para.text.strip()
         if not text:
             return False
-        
+
         if len(text) > 100:
             return False
-        
-        # 规范化文本：移除中文数字编号前缀（一、二、三...）
-        normalized_text = re.sub(r'^[一二三四五六七八九十]+[、．\s]*', '', text)
-        normalized_text = normalized_text.strip()
-        
-        # 如果提供了期望章节列表，使用它；否则使用默认的固定列表（向后兼容）
-        if expected_sections:
-            # 使用期望章节列表进行匹配
-            for section_title in expected_sections:
-                if not section_title or not isinstance(section_title, str):
-                    continue
-                # 精确匹配
-                if normalized_text == section_title:
-                    return True
-                # 规范化匹配（去除标点符号和空格）
-                try:
-                    normalized_section = self._normalize_section_name(section_title)
-                    normalized_para = self._normalize_section_name(normalized_text)
-                    if normalized_section == normalized_para:
-                        return True
-                except Exception as e:
-                    # 如果规范化失败，继续下一个章节
-                    logger.warning(f"规范化章节名称时出错: {e}, section_title: {section_title}", exc_info=True)
-                    continue
-        else:
-            # 默认的固定章节标题（向后兼容）
-            fixed_sections = [
-                '专业术语列表',
-                '发展历史',
-                '相关理论、技术及算法介绍',
-                '应用案例及分析',
-                '相关技术的未来发展趋势及你的评价',  # 标准格式
-                '相关技术的未来发展及我的评价',  # 文档中的实际格式
-                '必读经典论文',
-                '必读经典著作',
-                '参考文献'
-            ]
-            
-            # 检查是否匹配固定的章节标题
-            for section_title in fixed_sections:
-                if normalized_text == section_title:
-                    return True
-        
+
+        # 如果没有期望章节列表，使用宽松的默认识别
+        if not expected_sections:
+            # 格式特征识别（加粗、短文本等）
+            if format_info.get('bold', False) and len(text) <= 30:
+                return True
+
+            # 短文本且不以句子结尾的，可能认为是章节标题
+            if len(text) <= 50 and not text.endswith('。') and not text.endswith('.'):
+                return True
+
+            return False
+
+        # 基于期望章节名称进行宽松匹配
+        def normalize_text(t: str) -> str:
+            """标准化文本用于匹配"""
+            t = re.sub(r'\s+', '', t)  # 去除空格
+            t = re.sub(r'[：:、，,。.（）()【】\[\]《》]', '', t)  # 去除标点
+            return t.lower()
+
+        normalized_para_text = normalize_text(text)
+
+        # 对每个期望章节进行匹配
+        for expected_section in expected_sections:
+            normalized_expected = normalize_text(expected_section)
+
+            # 完全匹配
+            if normalized_expected in normalized_para_text or normalized_para_text in normalized_expected:
+                return True
+
+            # 包含匹配（段落文本包含期望章节，或期望章节包含段落文本）
+            # 关键词匹配：至少包含2个共同关键词
+            para_keywords = set(re.findall(r'[\u4e00-\u9fa5]{2,}', normalized_para_text))
+            expected_keywords = set(re.findall(r'[\u4e00-\u9fa5]{2,}', normalized_expected))
+            common_keywords = para_keywords & expected_keywords
+            if len(common_keywords) >= 2:
+                return True
+
+        # 如果期望章节匹配失败，仍然可以通过格式特征识别
+        # 格式特征识别（加粗、短文本等）
+        if format_info.get('bold', False) and len(text) <= 30:
+            return True
+
+        # 对于较短的无明确标识的文本，如果不以句子结尾，也认为是潜在章节标题
+        if len(text) <= 50 and not text.endswith('。') and not text.endswith('.'):
+            return True
+
         return False
     
     def _normalize_section_name(self, text: str) -> str:
@@ -407,188 +451,118 @@ class DocumentStructureConverter:
     
     async def _detect_content_start(self, doc: Document, filename: str, start_from_page: Optional[int] = None) -> int:
         """
-        智能检测文档内容开始位置（跳过模板页）
-        
-        使用多种策略：
-        1. 如果提供了 start_from_page，优先使用基于页数的估算方法
-        2. 通过报告标题定位（最准确）- 使用第二个匹配位置进行切分
-        3. 通过章节关键词定位（如"专业术语"、"发展历史"等）
-        4. 使用默认估算方法（每页约20个段落，跳过前5页）
-        
+        检测文档内容开始位置
+
         Args:
             doc: Word文档对象
             filename: 文件名
             start_from_page: 可选，从第几页开始（1-indexed），如果提供则优先使用此方法
-        
+
         Returns:
             内容开始的段落索引（从0开始）
         """
-        # 策略0: 如果明确指定了 start_from_page，优先使用基于页数的估算方法
-        # 这种方式类似于 parse_docx 函数的处理逻辑
+        # 如果明确指定了 start_from_page，使用基于页数的估算方法
         if start_from_page is not None and start_from_page > 0:
-            paragraphs_per_page = 20  # 每页约20个段落（与 parse_docx 保持一致）
+            paragraphs_per_page = 20  # 每页约20个段落
             start_paragraph = (start_from_page - 1) * paragraphs_per_page
             return min(start_paragraph, len(doc.paragraphs))
-        
-        # 策略1: 通过报告标题定位（使用第二个匹配位置进行切分）
-        report_title = await self._extract_report_title_from_filename(filename)
-        if report_title:
-            # 找到所有匹配的标题位置（使用去除空格和标点后的匹配）
-            title_positions = self._find_all_report_title_positions(doc, report_title)
-            
-            if title_positions:
-                # 如果找到多个位置，使用第二个位置（索引为1）进行切分
-                if len(title_positions) >= 2:
-                    # 第二个匹配位置（索引为1）
-                    second_position = title_positions[1]
-                    return second_position + 1  # 返回标题后面的段落索引
-                elif len(title_positions) == 1:
-                    # 如果只有一个位置，验证后使用
-                    if self._verify_content_start_position(doc, title_positions[0]):
-                        return title_positions[0] + 1
-        
-        # 策略2: 通过章节关键词定位（识别第一个实际章节）
-        section_keywords = [
-            '专业术语', '发展历史', '相关理论', '技术介绍', '算法介绍',
-            '应用案例', '未来趋势', '发展趋势', '参考文献', '必读著作',
-            '术语列表', '理论基础', '技术概述'
-        ]
-        
-        # 估算前5页的段落数（每页约20个段落）
-        estimated_template_paragraphs = 5 * 12  # 前5页约100个段落
-        search_start = min(estimated_template_paragraphs, len(doc.paragraphs))
-        
-        for idx in range(search_start):
-            text = doc.paragraphs[idx].text.strip()
-            if not text:
-                continue
-            
-            # 检查是否包含章节关键词
-            for keyword in section_keywords:
-                if keyword in text and len(text) < 100:  # 章节标题通常较短
-                    # 找到第一个章节标题，返回其索引作为内容开始
-                    return idx
-        
-        # 策略3: 如果没有找到，使用默认估算方法（跳过前3页，约60个段落）
-        paragraphs_per_page = 20
-        default_start_paragraphs = 60  # 默认跳过前60个段落（约3页）
-        estimated_start = default_start_paragraphs
-        return min(estimated_start, len(doc.paragraphs))
+
+        # 直接从文档开头开始处理
+        return 0
     
     async def convert_to_structured_data(self, file_path: str, filename: str, start_from_page: Optional[int] = None, expected_sections: Optional[List[str]] = None) -> Dict:
         """
-        将文档转换为结构化数据（支持 .docx 和 .doc）
-        
+        将文档转换为结构化数据（支持 .doc 和 .docx）
+
         Args:
             file_path: 文档文件路径
             filename: 文件名
-            start_from_page: 已废弃，保留以兼容旧代码
+            start_from_page: 可选，从第几页开始（1-indexed）
             expected_sections: 期望的章节列表（从评分规则中获取），如果为None则使用默认列表
-        
+
         Returns:
             结构化数据字典
         """
-        file_path_lower = file_path.lower()
-        
-        # 如果是 .doc 文件，使用简化的文本解析方式
-        if file_path_lower.endswith('.doc'):
-            return self._convert_doc_to_structured_data(file_path, filename, expected_sections)
-        
-        # .docx 文件使用原有的完整解析方式
-        doc = self.file_processor.read_docx(file_path)
-        
+        # 支持 .doc 和 .docx 文件，自动转换
+        doc = self.file_processor.read_document(file_path)
+
         paragraphs = []
         section_headers = []
-        
+
         metadata = {
             "filename": filename,
             "total_paragraphs": len(doc.paragraphs),
             "total_tables": len(doc.tables)
         }
-        
-        # 检测内容开始位置（基于报告标题的第二个匹配位置）
-        content_start_idx = await self._detect_content_start(doc, filename, start_from_page)
-        
-        # 查找需要过滤的内容范围
-        # 从"论文（作业）基本内容、写作格式要求和成绩评定"到"评阅人签字："
-        filter_start_keywords = [
-            "论文（作业）基本内容、写作格式要求和成绩评定",
-            "论文基本内容、写作格式要求和成绩评定",
-            "作业基本内容、写作格式要求和成绩评定"
-        ]
-        filter_end_keywords = [
-            "评阅人签字：",
-            "评阅人签字",
-            "评阅人："
-        ]
-        
-        filter_start_idx = None
-        filter_end_idx = None
-        
-        # 查找过滤范围的起始和结束位置
+
+        # 在基本信息提取之后，进行文档模板要求过滤
+        # 找到"评阅人签字"，这是模板格式要求的最后一个词
+        # 然后在"评阅人签字"之后查找报告题目，作为真正的正文开始位置
+        template_end_idx = None
+        content_start_idx = None
+
+        # 第一步：找到评阅人签字位置
         for idx, para in enumerate(doc.paragraphs):
             text = para.text.strip()
-            if filter_start_idx is None:
-                # 查找起始位置
-                for keyword in filter_start_keywords:
-                    if keyword in text:
-                        filter_start_idx = idx
-                        break
-            elif filter_end_idx is None:
-                # 查找结束位置（必须在起始位置之后）
-                if idx > filter_start_idx:
-                    for keyword in filter_end_keywords:
-                        if keyword in text:
-                            filter_end_idx = idx
-                            break
+            if "评阅人签字" in text:
+                template_end_idx = idx
+                break
 
-        # 预先计算每个表格在文档中对应的“锚点段落索引”
+        # 第二步：如果找到了评阅人签字，根据文件名中提取的报告题目查找正文开始位置
+        if template_end_idx is not None:
+            # 从文件名中提取报告题目
+            report_title = self._extract_report_title_from_filename(filename)
+
+            if report_title and report_title.strip():
+                # 从评阅人签字之后开始查找匹配的报告题目内容（限制搜索范围，避免搜索整个文档）
+                search_start = template_end_idx + 1
+                search_limit = min(search_start + 50, len(doc.paragraphs))  # 最多搜索50个段落
+
+                for idx in range(search_start, search_limit):
+                    para = doc.paragraphs[idx]
+                    text = para.text.strip()
+
+                    # 检查段落文本是否包含报告题目（标准化匹配）
+                    if self._is_report_title_match(text, report_title):
+                        content_start_idx = idx
+                        logger.info(f"找到正文开始位置：报告题目 '{report_title}' 在段落 {idx}")
+                        break
+
+                # 如果没找到匹配的报告题目，使用评阅人签字之后作为正文开始
+                if content_start_idx is None:
+                    content_start_idx = template_end_idx
+                    logger.info(f"未找到匹配的报告题目 '{report_title}'，使用评阅人签字之后(段落 {content_start_idx})作为正文开始位置")
+            else:
+                # 如果文件名中没有提取到报告题目，直接使用评阅人签字之后
+                content_start_idx = template_end_idx
+                logger.info(f"文件名中未提取到报告题目，使用评阅人签字之后(段落 {content_start_idx})作为正文开始位置")
+        else:
+            logger.warning("未找到'评阅人签字'标记，将从文档开头开始处理")
+            content_start_idx = 0
+
+        # 预先计算每个表格在文档中对应的"锚点段落索引"
         # 说明：python-docx 的 cell.paragraphs 不属于 doc.paragraphs，直接对比 _element 通常会失败
         # 因此这里用 document body 的元素顺序（p / tbl）来把每个 tbl 映射到它前一个段落索引
         table_anchor_map = self._get_table_anchor_paragraph_indices(doc)
         
-        # 遍历所有段落，只进行基本预处理（步骤1和2）
-        # 只处理内容开始位置之后的段落（跳过模板格式要求）
-        for idx, para in enumerate(doc.paragraphs):
-            # 跳过内容开始位置之前的所有段落（模板格式要求）
-            if idx < content_start_idx:
-                continue
-            text = para.text.strip()
-            
-            # 步骤2: 跳过需要过滤的内容范围（包括起始和结束段落）
-            if filter_start_idx is not None and filter_end_idx is not None:
-                if filter_start_idx <= idx <= filter_end_idx:
-                    continue
-            
-            # 只保留基本段落信息
-            paragraph_data = {
-                "index": idx,
-                "text": text,
-                "is_empty": not text
-            }
-            
-            paragraphs.append(paragraph_data)
-        
-        # 提取表格数据（在过滤之后，只提取正文区域的表格）
+        # 提取表格数据（在模板过滤之后，只提取正文区域的表格）
         tables_data = []
+        used_positions = set()  # 跟踪已使用的位置，避免冲突
+
         for table_idx, table in enumerate(doc.tables):
-            # 确定表格位置（优先使用 body 顺序映射，失败时回退估算）
-            table_paragraph_index = table_anchor_map.get(table_idx)
-            if table_paragraph_index is None:
-                table_paragraph_index = min(table_idx * 10, len(doc.paragraphs) - 1)
-            
-            # 过滤：跳过内容开始位置之前的表格（模板区域的表格）
-            if table_paragraph_index < content_start_idx:
+            # 确定表格位置（改进的位置计算逻辑）
+            table_paragraph_index = self._calculate_table_position(
+                table_idx, table_anchor_map, doc.paragraphs, content_start_idx, used_positions
+            )
+
+            # 过滤：跳过模板区域的表格（正文开始之前的表格）
+            if content_start_idx is not None and table_paragraph_index <= content_start_idx:
                 continue
-            
-            # 过滤：跳过需要过滤的内容范围内的表格
-            if filter_start_idx is not None and filter_end_idx is not None:
-                if filter_start_idx <= table_paragraph_index <= filter_end_idx:
-                    continue
-            
+
             table_info = {
                 "index": table_idx,
-                "paragraph_index": table_paragraph_index,
+                "paragraph_index": table_paragraph_index,  # 表格在文档中的位置索引
+                "element_type": "table",  # 明确标识为表格元素
                 "rows": len(table.rows),
                 "cols": len(table.columns) if table.rows else 0,
                 "data": []
@@ -604,30 +578,17 @@ class DocumentStructureConverter:
             
             tables_data.append(table_info)
         
-        # 保存预处理后的数据为Word格式（用于调试）- 只包含步骤1和2的结果
-        filter_info = {
-            "filter_start_idx": filter_start_idx,
-            "filter_end_idx": filter_end_idx,
-            "filtered_count": (filter_end_idx - filter_start_idx + 1) if (filter_start_idx is not None and filter_end_idx is not None) else 0
-        }
-        self._save_preprocessed_data_as_word_simple(paragraphs, tables_data, filter_info, file_path, filename)
-        
         # 继续处理：为章节提取准备完整的段落信息（包含格式）
         paragraphs_with_format = []
         section_headers = []
         
         for idx, para in enumerate(doc.paragraphs):
-            # 跳过内容开始位置之前的所有段落（模板格式要求）
-            if idx < content_start_idx:
+            # 跳过模板格式要求部分（正文开始之前的所有内容）
+            if content_start_idx is not None and idx <= content_start_idx:
                 continue
-                
+
             text = para.text.strip()
-            
-            # 跳过需要过滤的内容范围
-            if filter_start_idx is not None and filter_end_idx is not None:
-                if filter_start_idx <= idx <= filter_end_idx:
-                    continue
-            
+
             # 提取格式信息
             format_info = self._extract_paragraph_format(para)
             is_section_header = self._is_section_header(para, format_info, expected_sections)
@@ -636,6 +597,7 @@ class DocumentStructureConverter:
                 "index": idx,
                 "text": text,
                 "is_empty": not text,
+                "element_type": "paragraph",
                 "format": format_info,
                 "is_section_header": is_section_header,
                 "section_name": None
@@ -653,54 +615,72 @@ class DocumentStructureConverter:
             
             paragraphs_with_format.append(paragraph_data)
         
-        # 重构的章节提取逻辑：只提取一级章节（中文数字章节），二级及以下章节归属到一级章节
+        # 保存预处理后的数据为Word格式（用于调试）
+        filter_info = {
+            "template_end_idx": template_end_idx,
+            "content_start_idx": content_start_idx,
+            "filtered_count": (content_start_idx + 1) if content_start_idx is not None else 0
+        }
+        self._save_preprocessed_data_as_word_simple(paragraphs_with_format, tables_data, filter_info, file_path, filename)
+
+        # 构建统一的文档元素序列（按位置排序）
+        document_elements = self._build_document_elements_sequence(paragraphs_with_format, tables_data)
+
+        # 重构的章节提取逻辑：识别所有可能的章节标题，但更智能地处理内容归属
+        # 放宽章节识别条件，让LLM进行最终筛选
         sections = {}
-        current_top_level_section = None  # 当前的一级章节 (section_name, start_idx, content_indices)
-        
+        current_section = None  # 当前章节 (section_name, start_idx, content_indices, level)
+        section_candidates = []  # 存储所有识别到的章节候选
+
         for para_data in paragraphs_with_format:
             idx = para_data["index"]
-            
+
             if para_data["is_section_header"]:
                 section_name = para_data["section_name"]
-                
+
                 if not section_name:
                     continue
-                
+
                 # 检测章节层级
-                level = self._detect_section_level(para_data["text"])
+                level = self._detect_section_level(para_data["text"], expected_sections)
                 if level is None:
                     level = 1  # 默认层级
-                
-                # 只处理一级章节（level=1，即中文数字章节：一、二、三...）
-                if level == 1:
-                    # 如果之前有一级章节，先保存它
-                    if current_top_level_section is not None:
-                        prev_section_name, prev_start_idx, prev_content_indices = current_top_level_section
-                        sections[prev_section_name] = {
-                            "start_index": prev_start_idx,
-                            "end_index": idx - 1,
-                            "paragraph_indices": prev_content_indices.copy(),
-                            "content": None,
-                            "section_name": prev_section_name,
-                            "level": 1
-                        }
-                    
-                    # 开始新的一级章节
-                    current_top_level_section = (section_name, idx, [])
-                # 对于二级及以下章节（level > 1），不创建新章节，内容归属到当前一级章节
+
+                # 记录章节候选（不再严格按照层级划分）
+                section_candidates.append({
+                    "name": section_name,
+                    "index": idx,
+                    "level": level,
+                    "text": para_data["text"]
+                })
+
+                # 如果之前有章节，先保存它
+                if current_section is not None:
+                    prev_name, prev_start_idx, prev_content_indices, prev_level = current_section
+                    sections[prev_name] = {
+                        "start_index": prev_start_idx,
+                        "end_index": idx - 1,
+                        "paragraph_indices": prev_content_indices.copy(),
+                        "content": None,
+                        "section_name": prev_name,
+                        "level": prev_level
+                    }
+
+                # 开始新章节（所有被识别为章节标题的都作为独立章节）
+                current_section = (section_name, idx, [], level)
                 # 这些章节标题本身也会被添加到当前一级章节的内容中
             else:
-                # 非章节标题段落，归属到当前一级章节
-                if current_top_level_section and para_data["text"]:
+                # 非章节标题段落，归属到当前章节
+                if current_section and para_data["text"]:
                     # 检查是否是有效内容（非空且不是纯标点）
                     text = para_data["text"].strip()
                     if text and len(text) > 0:
-                        # 添加到当前一级章节的内容
-                        current_top_level_section[2].append(idx)
-        
-        # 处理最后一个一级章节
-        if current_top_level_section is not None:
-            section_name, start_idx, content_indices = current_top_level_section
+                        # 添加到当前章节的内容
+                        current_section[2].append(idx)
+
+        # 处理最后一个章节
+        if current_section is not None:
+            section_name, start_idx, content_indices, level = current_section
             # 使用最后一个段落的原始索引（不是过滤后列表的索引）
             last_end_idx = paragraphs_with_format[-1]["index"] if paragraphs_with_format else start_idx
             sections[section_name] = {
@@ -709,8 +689,10 @@ class DocumentStructureConverter:
                 "paragraph_indices": content_indices.copy(),
                 "content": None,
                 "section_name": section_name,
-                "level": 1
+                "level": level
             }
+
+        # 继续处理表格数据...
         
         # 改进的表格位置计算（在过滤之后提取表格数据）
         tables = []
@@ -719,16 +701,11 @@ class DocumentStructureConverter:
             table_paragraph_index = table_anchor_map.get(table_idx)
             if table_paragraph_index is None:
                 table_paragraph_index = min(table_idx * 10, len(doc.paragraphs) - 1)
-            
-            # 过滤：跳过内容开始位置之前的表格（模板区域的表格）
-            if table_paragraph_index < content_start_idx:
+
+            # 过滤：跳过模板区域的表格（正文开始之前的表格）
+            if content_start_idx is not None and table_paragraph_index <= content_start_idx:
                 continue
-            
-            # 过滤：跳过需要过滤的内容范围内的表格
-            if filter_start_idx is not None and filter_end_idx is not None:
-                if filter_start_idx <= table_paragraph_index <= filter_end_idx:
-                    continue
-            
+
             table_data = {
                 "index": table_idx,
                 "paragraph_index": table_paragraph_index,
@@ -785,7 +762,7 @@ class DocumentStructureConverter:
                 
                 # 如果遇到下一个一级章节标题，停止提取
                 if para_data.get("is_section_header", False):
-                    level = self._detect_section_level(para_data.get("text", ""))
+                    level = self._detect_section_level(para_data.get("text", ""), expected_sections)
                     if level == 1:
                         # 遇到下一个一级章节，停止提取
                         break
@@ -830,7 +807,7 @@ class DocumentStructureConverter:
                         # 对于特殊章节，跳过子章节标题继续搜索
                         next_section_name = para_data.get("section_name", "")
                         # 如果下一个章节是子章节（层级更高），继续搜索
-                        next_level = self._detect_section_level(para_data.get("text", ""))
+                        next_level = self._detect_section_level(para_data.get("text", ""), expected_sections)
                         current_level = section_info.get("level", 1)
                         if next_level and next_level > current_level:
                             continue
@@ -927,7 +904,9 @@ class DocumentStructureConverter:
             "paragraphs": paragraphs_with_format,  # 返回所有段落（包含模板页）
             "section_headers": section_headers,
             "sections": sections,
-            "tables": tables
+            "tables": tables,
+            "document_elements": document_elements,  # 统一的文档元素序列（按位置排序）
+            "section_candidates": section_candidates  # 章节候选列表，供LLM筛选
         }
     
     def _save_preprocessed_data_as_word_simple(
@@ -964,12 +943,15 @@ class DocumentStructureConverter:
             info_para.add_run(f'\n总表格数: {len(tables_data)}')
             
             # 显示过滤信息
-            if filter_info.get("filter_start_idx") is not None and filter_info.get("filter_end_idx") is not None:
-                info_para.add_run(f'\n过滤范围: 段落 {filter_info["filter_start_idx"]} 到 {filter_info["filter_end_idx"]} (共过滤 {filter_info["filtered_count"]} 个段落)')
+            template_end = filter_info.get("template_end_idx")
+            content_start = filter_info.get("content_start_idx")
+            if content_start is not None:
+                if template_end != content_start:
+                    info_para.add_run(f'\n过滤范围: 找到评阅人签字(段落{template_end})，正文从报告题目开始(段落{content_start})，共过滤 {filter_info["filtered_count"]} 个段落')
+                else:
+                    info_para.add_run(f'\n过滤范围: 找到评阅人签字(段落{template_end})但未找到报告题目，从评阅人签字之后开始，共过滤 {filter_info["filtered_count"]} 个段落')
             else:
-                info_para.add_run(f'\n过滤范围: 未找到需要过滤的内容')
-            
-            info_para.add_run(f'\n说明: 只进行了文档读取和模板内容过滤')
+                info_para.add_run(f'\n过滤范围: 未找到评阅人签字标记')
             
             doc.add_paragraph()  # 空行
             
@@ -1119,107 +1101,113 @@ class DocumentStructureConverter:
             logger.debug(f"表格位置映射失败，回退到估算方法: {str(e)}")
             return {}
     
-    def _convert_doc_to_structured_data(self, file_path: str, filename: str, expected_sections: Optional[List[str]] = None) -> Dict:
+
+    def _build_document_elements_sequence(self, paragraphs_with_format: List[Dict], tables_data: List[Dict]) -> List[Dict]:
         """
-        将 .doc 文件转换为结构化数据（简化版本，因为无法获得完整的文档结构）
-        
+        构建统一的文档元素序列（按位置排序）
+
         Args:
-            file_path: .doc 文件路径
-            filename: 文件名
-            expected_sections: 期望的章节列表
-        
+            paragraphs_with_format: 段落数据（包含格式信息）
+            tables_data: 表格数据
+
         Returns:
-            结构化数据字典
+            按位置排序的文档元素序列，每个元素包含类型和位置信息
         """
-        # 提取文本内容
-        text = self.file_processor.extract_text_from_doc(file_path, start_from_page=1)
-        lines = text.split('\n')
-        
-        paragraphs = []
-        section_headers = []
-        sections = {}
-        
-        current_section = None
-        current_content = []
-        
-        # 章节标题的正则表达式模式
-        section_patterns = [
-            r'^\d+[\.、]\s*(.+)$',  # 1. 章节名 或 1、章节名
-            r'^第[一二三四五六七八九十\d]+[章节部分]\s*(.+)$',  # 第一章 章节名
-            r'^(.+)[：:]\s*$',  # 章节名：
-        ]
-        
-        # 期望的章节关键词（用于匹配）
-        expected_keywords = []
-        if expected_sections:
-            for section in expected_sections:
-                # 提取关键词（去除标点符号）
-                keywords = re.sub(r'[：:、，,。.（）()\s]', '', section)
-                expected_keywords.append(keywords.lower())
-        
-        for idx, line in enumerate(lines):
-            line = line.strip()
-            if not line:
-                continue
-            
-            # 检查是否是章节标题
-            is_section_header = False
-            section_name = None
-            
-            for pattern in section_patterns:
-                match = re.match(pattern, line)
-                if match:
-                    potential_section = match.group(1).strip()
-                    # 检查是否匹配期望的章节
-                    if expected_sections:
-                        for expected_section, keyword in zip(expected_sections, expected_keywords):
-                            if keyword in potential_section.lower() or potential_section.lower() in keyword:
-                                is_section_header = True
-                                section_name = expected_section
-                                break
-                    else:
-                        # 如果没有期望章节列表，使用原始标题
-                        is_section_header = True
-                        section_name = potential_section
-                    break
-            
-            if is_section_header and section_name:
-                # 保存之前的章节内容
-                if current_section and current_content:
-                    sections[current_section] = '\n'.join(current_content)
-                
-                # 开始新章节
-                current_section = section_name
-                current_content = []
-                section_headers.append({
-                    "section_name": section_name,
-                    "index": idx,
-                    "level": 1
-                })
-            else:
-                # 添加到当前章节内容
-                if current_section:
-                    current_content.append(line)
-                else:
-                    # 如果还没有章节，添加到段落中
-                    paragraphs.append({
-                        "index": idx,
-                        "text": line,
-                        "is_empty": False
-                    })
-        
-        # 保存最后一个章节
-        if current_section and current_content:
-            sections[current_section] = '\n'.join(current_content)
-        
-        return {
-            "filename": filename,
-            "total_paragraphs": len(paragraphs),
-            "total_tables": 0,  # .doc 文件无法提取表格
-            "paragraphs": paragraphs,
-            "section_headers": section_headers,
-            "sections": sections,
-            "metadata": {
-                "filename": filename
+        document_elements = []
+
+        # 添加段落元素
+        for para_data in paragraphs_with_format:
+            element = {
+                "type": "paragraph",
+                "position": para_data["index"],
+                "data": para_data
             }
-        }
+            document_elements.append(element)
+
+        # 添加表格元素
+        for table_data in tables_data:
+            element = {
+                "type": "table",
+                "position": table_data["paragraph_index"],
+                "data": table_data
+            }
+            document_elements.append(element)
+
+        # 按位置排序
+        document_elements.sort(key=lambda x: x["position"])
+
+        # 验证位置唯一性（调试用）
+        self._validate_element_positions(document_elements)
+
+        return document_elements
+
+    def _calculate_table_position(self, table_idx: int, table_anchor_map: Dict[int, int],
+                                 paragraphs, content_start_idx: Optional[int],
+                                 used_positions: set) -> int:
+        """
+        智能计算表格位置，避免与其他元素位置冲突
+
+        Args:
+            table_idx: 表格索引
+            table_anchor_map: 表格到段落的锚点映射
+            paragraphs: 文档段落列表
+            template_end_idx: 模板结束位置
+            used_positions: 已使用的位置集合
+
+        Returns:
+            计算出的表格位置索引
+        """
+        # 1. 优先使用精确的锚点映射
+        if table_idx in table_anchor_map:
+            candidate_pos = table_anchor_map[table_idx]
+            # 确保位置在有效范围内且不冲突
+            max_pos = len(paragraphs) - 1
+            candidate_pos = min(candidate_pos, max_pos)
+
+            # 如果位置已被使用，尝试找邻近位置
+            if candidate_pos not in used_positions:
+                used_positions.add(candidate_pos)
+                return candidate_pos
+
+        # 2. 智能估算位置（基于表格索引和文档结构）
+        # 计算基础位置：考虑模板过滤后的实际起始位置
+        base_offset = (content_start_idx + 1) if content_start_idx is not None else 0
+        estimated_pos = base_offset + (table_idx + 1) * 3  # 每个表格间隔3个段落
+
+        # 3. 确保位置不冲突且在有效范围内
+        max_pos = len(paragraphs) - 1
+        candidate_pos = min(estimated_pos, max_pos)
+
+        # 如果位置冲突，寻找下一个可用位置
+        original_pos = candidate_pos
+        while candidate_pos in used_positions:
+            candidate_pos += 1
+            # 防止无限循环
+            if candidate_pos > max_pos + 10:  # 允许稍微超出段落范围
+                candidate_pos = original_pos  # 回退到原始位置
+                break
+
+        used_positions.add(candidate_pos)
+        return candidate_pos
+
+    def _validate_element_positions(self, document_elements: List[Dict]) -> None:
+        """
+        验证文档元素位置的唯一性，记录警告但不中断执行
+
+        Args:
+            document_elements: 文档元素列表（已排序）
+        """
+        positions = []
+        duplicates = []
+
+        for i, element in enumerate(document_elements):
+            pos = element["position"]
+            if pos in positions:
+                duplicates.append(f"{element['type']} at position {pos} (index {i})")
+            positions.append(pos)
+
+        if duplicates:
+            logger.warning(f"发现位置重复的文档元素: {', '.join(duplicates)}")
+            logger.warning("这可能导致内容提取顺序异常，但不会中断处理流程")
+        else:
+            logger.debug(f"文档元素位置验证通过，共 {len(document_elements)} 个元素")

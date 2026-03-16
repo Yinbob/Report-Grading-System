@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react'
 import { Card, Row, Col, Button, Table, message, Space } from 'antd'
 import { DownloadOutlined } from '@ant-design/icons'
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts'
-import api from '../../services/api'
+import api, { getErrorMessage } from '../../services/api'
 import dayjs from 'dayjs'
 
 const Analytics = () => {
@@ -68,7 +68,7 @@ const Analytics = () => {
       })))
     } catch (error) {
       console.error('加载失败:', error)
-      message.error('加载失败：' + (error.response?.data?.detail || '未知错误'))
+      message.error('加载失败：' + getErrorMessage(error))
     } finally {
       setLoading(false)
     }
@@ -111,7 +111,7 @@ const Analytics = () => {
       message.success('导出成功')
     } catch (error) {
       console.error('导出失败:', error)
-      message.error('导出失败：' + (error.response?.data?.detail || '未知错误'))
+      message.error('导出失败：' + getErrorMessage(error))
     }
   }
 
@@ -142,7 +142,7 @@ const Analytics = () => {
       if (error.code === 'ECONNABORTED') {
         message.error('导出超时：数据量较大，请稍后重试或联系管理员')
       } else {
-        message.error('导出失败：' + (error.response?.data?.detail || '未知错误'))
+        message.error('导出失败：' + getErrorMessage(error))
       }
     }
   }
@@ -166,7 +166,6 @@ const Analytics = () => {
     }
   })) : []
 
-  // 已删除班级对比图表数据
   const classComparisonData = []
 
   return (
@@ -238,8 +237,6 @@ const Analytics = () => {
           </ResponsiveContainer>
         </Card>
       )}
-
-      {/* 已删除班级对比图表 */}
 
       {gradeTable.length > 0 && (
         <Card title="详细成绩">

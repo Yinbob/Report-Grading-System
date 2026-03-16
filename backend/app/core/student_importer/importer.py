@@ -5,8 +5,7 @@ import pandas as pd
 from typing import List, Dict, Tuple
 from sqlalchemy.orm import Session
 from app.models.user import User, UserRole
-# 已删除 Class, ClassStudent 导入
-from app.core.auth.security import get_password_hash
+from app.utils.password import get_password_hash
 
 
 class StudentImporter:
@@ -35,8 +34,6 @@ class StudentImporter:
                     'error': f'缺少必需的列：{", ".join(missing_columns)}'
                 }
             
-            # 已删除班级验证
-            
             success_count = 0
             error_count = 0
             errors = []
@@ -59,7 +56,6 @@ class StudentImporter:
                     ).first()
                     
                     if existing_user:
-                        # 已删除班级功能，学生已存在则跳过
                         continue
                     else:
                         # 创建新学生
@@ -90,9 +86,7 @@ class StudentImporter:
                             is_active=True
                         )
                         self.db.add(new_user)
-                        self.db.flush()  # 获取ID
-                        
-                        # 已删除班级功能
+                        self.db.flush()
                         success_count += 1
                 
                 except Exception as e:

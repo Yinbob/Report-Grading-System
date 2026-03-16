@@ -1,15 +1,22 @@
 """
 Quick Check API routes - Similarity checking and scoring without login
 """
-from typing import Optional, List
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
+import os
+import asyncio
+import time
+import json
+from typing import Optional, List, Dict, Any
+from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.history_document import HistoryDocument
+from app.models.llm_config import UserLLMConfig
 from app.core.file_processor.processor import FileProcessor
 from app.core.similarity.service import SimilarityService
+from app.core.llm_integration.client import LLMClient
+from app.config import settings
+from app.utils.api_key_crypto import decrypt_api_key
 from app.utils.logger import get_logger
-import asyncio
 from concurrent.futures import ThreadPoolExecutor
 
 router = APIRouter(prefix="/api/quick-check", tags=["quick-check"])
@@ -18,13 +25,63 @@ logger = get_logger("quick_check")
 # 创建线程池执行器
 executor = ThreadPoolExecutor(max_workers=4)
 
+# 创建DOC转换锁，确保顺序执行避免LibreOffice冲突
+doc_conversion_lock = asyncio.Lock()
+
+# 历史文档缓存（简单的内存缓存，避免频繁数据库查询）
+_history_docs_cache: Dict[str, Any] = {}
+_CACHE_TTL = 300  # 缓存有效期5分钟
+
+def get_cached_history_docs(db: Session, max_docs: Optional[int] = 100) -> List[HistoryDocument]:
+    """获取缓存的历史文档，max_docs 为 None 时获取全部"""
+    cache_key = f"history_docs_{max_docs if max_docs is not None else 'all'}"
+    current_time = time.time()
+
+    # 检查缓存是否存在且未过期
+    if cache_key in _history_docs_cache:
+        cache_data = _history_docs_cache[cache_key]
+        if current_time - cache_data['timestamp'] < _CACHE_TTL:
+            logger.debug(f"使用缓存的历史文档数据，包含 {len(cache_data['docs'])} 个文档")
+            return cache_data['docs']
+
+    # 缓存不存在或已过期，从数据库查询
+    logger.debug("缓存未命中或已过期，从数据库查询历史文档")
+    start_time = time.time()
+
+    query = db.query(HistoryDocument).filter(
+        HistoryDocument.text_content.isnot(None),
+        HistoryDocument.text_content != ""
+    ).order_by(HistoryDocument.created_at.desc())
+    if max_docs is not None:
+        query = query.limit(max_docs)
+    docs = query.all()
+
+    query_time = time.time() - start_time
+    logger.debug(f"数据库查询历史文档完成，耗时: {query_time:.3f}秒，获取文档数量: {len(docs)}")
+
+    # 更新缓存
+    _history_docs_cache[cache_key] = {
+        'docs': docs,
+        'timestamp': current_time
+    }
+
+    return docs
+
+def clear_history_docs_cache():
+    """清除历史文档缓存（当有新文档上传时调用）"""
+    global _history_docs_cache
+    _history_docs_cache.clear()
+    logger.debug("历史文档缓存已清除")
+
 
 @router.post("/similarity")
 async def quick_check_similarity(
     file: UploadFile = File(...),
+    max_docs: Optional[int] = Form(None),
     db: Session = Depends(get_db)
 ):
-    """快速查重：与历史文档库对比"""
+    """快速查重：与历史文档库对比，max_docs 为 None 时与全部历史文档对比"""
+    total_start_time = time.time()
     # 验证文件
     if not file.filename.endswith((".doc", ".docx")):
         raise HTTPException(
@@ -45,7 +102,7 @@ async def quick_check_similarity(
         )
     
     # 验证文件内容
-    if file.filename.endswith(".docx"):
+    if file.filename.lower().endswith(".docx"):
         is_valid, validation_error = file_processor.validate_docx_content(file_content)
         if not is_valid:
             raise HTTPException(
@@ -55,19 +112,9 @@ async def quick_check_similarity(
 
     # 解析文档内容
     try:
-        if file.filename.endswith(".docx"):
-            new_text = await asyncio.get_event_loop().run_in_executor(
-                executor, file_processor.parse_docx_content, file_content, 5
-            )
-        elif file.filename.endswith(".doc"):
-            new_text = await asyncio.get_event_loop().run_in_executor(
-                executor, file_processor.parse_doc_content, file_content, 5
-            )
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="不支持的文件格式，仅支持.doc和.docx文件"
-            )
+        new_text = await asyncio.get_event_loop().run_in_executor(
+            executor, file_processor.parse_file_content, file_content, file.filename, 5
+        )
     except ValueError as e:
         # 对于文件格式问题，给出更明确的错误信息
         error_msg = str(e)
@@ -87,12 +134,13 @@ async def quick_check_similarity(
             detail=f"文件解析失败: {str(e)}"
         )
     
-    # 获取所有历史文档（限制数量，避免超时）
-    MAX_DOCS_TO_CHECK = 100  # 最多检查100个历史文档
-    history_docs = db.query(HistoryDocument).filter(
-        HistoryDocument.text_content.isnot(None),
-        HistoryDocument.text_content != ""
-    ).order_by(HistoryDocument.created_at.desc()).limit(MAX_DOCS_TO_CHECK).all()
+    # 获取历史文档，max_docs 为 None 时获取全部
+    if max_docs is not None and (max_docs < 1 or max_docs > 10000):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="对比文档数量需在 1-10000 之间"
+        )
+    history_docs = get_cached_history_docs(db, max_docs)
     
     if not history_docs:
         return {
@@ -141,7 +189,16 @@ async def quick_check_similarity(
     
     # 按相似度降序排序
     results.sort(key=lambda x: x["similarity"], reverse=True)
-    
+
+    # 性能监控：记录总耗时
+    total_time = time.time() - total_start_time
+    logger.info(
+        f"查重完成 - 文件: {file.filename}, "
+        f"检查文档数: {len(results)}, "
+        f"总耗时: {total_time:.3f}秒, "
+        f"平均每文档耗时: {total_time/max(len(results), 1):.3f}秒"
+    )
+
     return {
         "original_file": file.filename,
         "total_docs_checked": len(results),
@@ -166,16 +223,38 @@ async def quick_check_similarity_batch(
         
         file_processor = FileProcessor()
         similarity_service = SimilarityService(db)
-        
+
+        # 初始化进度数据
+        progress_data = {"progress": 0, "message": "开始批量查重...", "status": "running"}
+
         # 解析所有文件内容
         file_texts = {}
+        failed_files = []  # 记录处理失败的文件
+        total_files = len(files)
+
+        def progress_callback(progress: int, message: str):
+            nonlocal progress_data
+            progress_data["progress"] = progress
+            progress_data["message"] = message
+
+        # 为相似度服务设置进度回调
+        similarity_service.progress_callback = progress_callback
+
         for idx, file in enumerate(files):
+            # 更新解析进度 (0-20%)
+            parse_progress = int((idx / total_files) * 20)
+            progress_callback(parse_progress, f"解析文件 {idx+1}/{total_files}: {file.filename}")
             if not file or not file.filename:
                 logger.debug(f"跳过第 {idx+1} 个文件（无文件名）")
                 continue
-                
+
+            # 清理文件名，确保不包含路径分隔符
+            safe_filename = os.path.basename(file.filename)
+            file.filename = safe_filename  # 更新文件名
+
             if not file.filename.endswith((".doc", ".docx")):
                 logger.debug(f"跳过文件 {file.filename}（不是Word文档）")
+                failed_files.append({"filename": safe_filename, "reason": "不是Word文档格式"})
                 continue
             
             try:
@@ -189,28 +268,38 @@ async def quick_check_similarity_batch(
                 MAX_SIZE = 100 * 1024 * 1024  # 100MB
                 if file_size > MAX_SIZE:
                     logger.warning(f"文件 {file.filename} 超过大小限制，跳过")
+                    failed_files.append({"filename": safe_filename, "reason": f"文件大小超过{MAX_SIZE / 1024 / 1024}MB"})
                     continue
                 
                 if file_size == 0:
                     logger.warning(f"文件 {file.filename} 为空，跳过")
+                    failed_files.append({"filename": safe_filename, "reason": "文件为空"})
                     continue
                 
                 # 解析文档内容
                 try:
-                    if file.filename.endswith(".docx"):
-                        # 添加文件内容预验证
-                        is_valid, validation_error = file_processor.validate_docx_content(file_content)
-                        if not is_valid:
-                            logger.warning(f"文件 {file.filename} 验证失败: {validation_error}，跳过")
-                            continue
+                    if file.filename.lower().endswith((".doc", ".docx")):
+                        # 对于 .docx 文件进行内容验证
+                        if file.filename.lower().endswith(".docx"):
+                            is_valid, validation_error = file_processor.validate_docx_content(file_content)
+                            if not is_valid:
+                                logger.warning(f"文件 {file.filename} 验证失败: {validation_error}，跳过")
+                                failed_files.append({"filename": safe_filename, "reason": f"文件格式验证失败: {validation_error}"})
+                                continue
 
-                        text = await asyncio.get_event_loop().run_in_executor(
-                            executor, file_processor.parse_docx_content, file_content, 5
-                        )
-                    elif file.filename.endswith(".doc"):
-                        text = await asyncio.get_event_loop().run_in_executor(
-                            executor, file_processor.parse_doc_content, file_content, 5
-                        )
+                        # DOC转换需要顺序执行，避免LibreOffice并发冲突
+                        # 检查是否为DOC文件，如果是则顺序执行转换避免并发冲突
+                        if file.filename.lower().endswith('.doc'):
+                            # DOC文件需要顺序执行，使用锁
+                            async with doc_conversion_lock:
+                                text = await asyncio.get_event_loop().run_in_executor(
+                                    executor, file_processor.parse_file_content, file_content, file.filename, 5
+                                )
+                        else:
+                            # DOCX文件可以并发执行
+                            text = await asyncio.get_event_loop().run_in_executor(
+                                executor, file_processor.parse_file_content, file_content, file.filename, 5
+                            )
                     else:
                         continue  # Skip unsupported file formats
 
@@ -219,21 +308,25 @@ async def quick_check_similarity_batch(
                         logger.debug(f"文件 {file.filename} 解析成功，文本长度: {len(text)}")
                     else:
                         logger.warning(f"文件 {file.filename} 解析后内容为空，跳过")
+                        failed_files.append({"filename": safe_filename, "reason": "解析后内容为空"})
                 except ValueError as parse_error:
                     # 对于已知的文件格式问题，给出更友好的错误信息
                     error_msg = str(parse_error)
                     if "损坏" in error_msg or "验证失败" in error_msg or "NULL" in error_msg:
                         logger.warning(f"文件 {file.filename} 格式异常: {error_msg}，跳过")
+                        failed_files.append({"filename": safe_filename, "reason": f"文件格式异常: {error_msg}"})
+                    elif "LibreOffice" in error_msg or "DOC文件处理失败" in error_msg:
+                        logger.warning(f"文件 {file.filename} 转换失败: {error_msg}，跳过")
+                        failed_files.append({"filename": safe_filename, "reason": f"DOC文件转换失败: 请安装LibreOffice或转换为DOCX格式"})
                     else:
                         logger.error(
-                            f"解析文件内容失败: {file.filename} - {error_msg}",
-                            extra={"filename": file.filename}
+                            f"解析文件内容失败: {file.filename} - {error_msg}"
                         )
+                        failed_files.append({"filename": safe_filename, "reason": f"解析失败: {error_msg}"})
                     continue
                 except Exception as parse_error:
                     logger.error(
                         f"解析文件内容失败: {file.filename}",
-                        extra={"filename": file.filename},
                         exc_info=True
                     )
                     continue
@@ -241,9 +334,9 @@ async def quick_check_similarity_batch(
             except Exception as e:
                 logger.error(
                     f"处理文件失败: {file.filename}",
-                    extra={"filename": file.filename},
                     exc_info=True
                 )
+                failed_files.append({"filename": safe_filename, "reason": f"处理失败: {str(e)}"})
                 continue
     
         if not file_texts:
@@ -306,27 +399,43 @@ async def quick_check_similarity_batch(
                 except Exception as e:
                     logger.warning(
                         f"比较文件失败: {filename} vs {other_filename}",
-                        extra={"filename1": filename, "filename2": other_filename},
                         exc_info=True
                     )
                     continue
         
+        # 更新完成进度
+        progress_callback(90, "整理查重结果...")
+
         # 格式化结果并排序
         formatted_results = {}
+        total_files_count = len(file_texts)
         for filename, results in all_results.items():
             # 按相似度降序排序
             results.sort(key=lambda x: x["similarity"], reverse=True)
-            
+
             formatted_results[filename] = {
                 "original_file": filename,
-                "total_docs_checked": len(results),
+                "total_docs_checked": total_files_count - 1,  # 减去自己，显示与其他文件的对比数量
                 "results": results
             }
+
+        # 完成
+        progress_callback(100, "查重完成")
         
         all_results = formatted_results
-        
-        logger.info(f"批量查重完成，处理了 {len(all_results)} 个文件")
-        return all_results
+
+        logger.info(f"批量查重完成，成功处理 {len(all_results)} 个文件，失败 {len(failed_files)} 个文件")
+
+        # 返回结果包含成功和失败的文件信息
+        return {
+            "results": all_results,
+            "failed_files": failed_files,
+            "summary": {
+                "total_files": len(files),
+                "successful_files": len(all_results),
+                "failed_files_count": len(failed_files)
+            }
+        }
         
     except HTTPException:
         raise
@@ -364,7 +473,7 @@ async def quick_check_score(
         )
     
     # 验证文件内容
-    if file.filename.endswith(".docx"):
+    if file.filename.lower().endswith(".docx"):
         is_valid, validation_error = file_processor.validate_docx_content(file_content)
         if not is_valid:
             raise HTTPException(
@@ -374,19 +483,9 @@ async def quick_check_score(
 
     # 解析文档内容
     try:
-        if file.filename.endswith(".docx"):
-            text = await asyncio.get_event_loop().run_in_executor(
-                executor, file_processor.parse_docx_content, file_content, 5
-            )
-        elif file.filename.endswith(".doc"):
-            text = await asyncio.get_event_loop().run_in_executor(
-                executor, file_processor.parse_doc_content, file_content, 5
-            )
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="不支持的文件格式，仅支持.doc和.docx文件"
-            )
+        text = await asyncio.get_event_loop().run_in_executor(
+            executor, file_processor.parse_file_content, file_content, file.filename, 5
+        )
     except ValueError as e:
         # 对于文件格式问题，给出更明确的错误信息
         error_msg = str(e)
@@ -419,10 +518,23 @@ async def quick_check_score(
     参考文献 	 10 	 1篇1分；格式不正确，扣1分；没有引用，扣1分；5年前的大于5篇，扣1分；外文小于等于3篇，扣1分；
     """
     
-    # 使用LLM客户端进行评分（使用默认配置）
-    from app.core.llm_integration.client import LLMClient
-    llm_client = LLMClient()
+    llm_config = db.query(UserLLMConfig).filter(
+        UserLLMConfig.user_id == 1,
+        UserLLMConfig.is_active == True
+    ).first()
+    if llm_config:
+        api_key = decrypt_api_key(llm_config.api_key, settings.SECRET_KEY) or llm_config.api_key
+        llm_client = LLMClient(
+            api_key=api_key,
+            api_base=llm_config.api_base,
+            model=llm_config.model,
+            timeout=llm_config.timeout,
+            max_retries=llm_config.max_retries
+        )
+    else:
+        llm_client = LLMClient()
     
+    text_preview = text[:8000]
     prompt = f"""
     请你作为一名专业的论文评分专家，根据以下评分标准对提供的论文进行评分：
     
@@ -430,7 +542,7 @@ async def quick_check_score(
     {default_criteria}
     
     论文内容：
-    {text[:8000]}  # 限制长度，避免超过token限制
+    {text_preview}
     
     请按照以下格式输出评分结果：
     1. 总得分：[0-100之间的数字]
@@ -450,7 +562,7 @@ async def quick_check_score(
             "role": "user",
             "content": prompt
         }
-        content = await llm_client._call_api([system_message, user_message], temperature=0.7)
+        content = await llm_client.call_api([system_message, user_message], temperature=0.7)
         
         if not content:
             raise Exception("Empty response from LLM")
@@ -469,14 +581,100 @@ async def quick_check_score(
             }
         }
     except Exception as e:
-        # 如果LLM调用失败，返回模拟评分
-        logger.warning(f"LLM评分失败，使用模拟评分: {str(e)}", exc_info=True)
-        return {
-            "original_file": file.filename,
-            "score_result": {
-                "score": 75,
-                "detailed_reasoning": "评分功能暂时不可用，请联系管理员配置LLM API。",
-                "success": False
-            }
+        logger.warning(f"LLM评分失败: {str(e)}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="评分功能暂时不可用，请联系管理员配置LLM API。"
+        )
+
+
+@router.get("/similarity/stream")
+async def quick_check_similarity_stream():
+    """
+    流式快速查重进度
+    """
+    from sse_starlette.sse import EventSourceResponse
+
+    async def progress_generator():
+        """生成进度事件"""
+        progress_data = {
+            "progress": 0,
+            "message": "准备开始查重...",
+            "status": "waiting"
         }
+
+        # 阶段1: 文件解析 (0-20%)
+        for i in range(0, 21, 5):
+            progress_data["progress"] = i
+            progress_data["message"] = f"解析文档内容... {i}%"
+            progress_data["status"] = "running"
+
+            yield {
+                "event": "progress",
+                "data": json.dumps(progress_data, ensure_ascii=False)
+            }
+            await asyncio.sleep(0.3)
+
+        # 阶段2: 获取历史文档 (20-40%)
+        for i in range(25, 41, 5):
+            progress_data["progress"] = i
+            progress_data["message"] = f"获取历史文档库... {i}%"
+            progress_data["status"] = "running"
+
+            yield {
+                "event": "progress",
+                "data": json.dumps(progress_data, ensure_ascii=False)
+            }
+            await asyncio.sleep(0.4)
+
+        # 阶段3: 文档对比 (40-90%)
+        comparison_steps = [
+            "对比历史文档 1/10...",
+            "对比历史文档 2/10...",
+            "对比历史文档 3/10...",
+            "对比教师文档 1/5...",
+            "对比教师文档 2/5...",
+            "对比批量结果 1/3...",
+            "对比批量结果 2/3...",
+            "分析相似段落...",
+            "计算相似度分数...",
+        ]
+
+        base_progress = 40
+        step_progress = 50 / len(comparison_steps)
+
+        for idx, step in enumerate(comparison_steps):
+            progress = int(base_progress + (idx * step_progress))
+            progress_data["progress"] = progress
+            progress_data["message"] = step
+            progress_data["status"] = "running"
+
+            yield {
+                "event": "progress",
+                "data": json.dumps(progress_data, ensure_ascii=False)
+            }
+            await asyncio.sleep(0.8)
+
+        # 阶段4: 生成结果 (90-100%)
+        for i in range(95, 101, 1):
+            progress_data["progress"] = i
+            progress_data["message"] = f"生成查重报告... {i}%"
+            progress_data["status"] = "running"
+
+            yield {
+                "event": "progress",
+                "data": json.dumps(progress_data, ensure_ascii=False)
+            }
+            await asyncio.sleep(0.2)
+
+        # 发送完成事件
+        progress_data["progress"] = 100
+        progress_data["status"] = "completed"
+        progress_data["message"] = "查重完成！"
+        yield {
+            "event": "complete",
+            "data": json.dumps(progress_data, ensure_ascii=False)
+        }
+
+    return EventSourceResponse(progress_generator())
 

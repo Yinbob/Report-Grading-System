@@ -26,34 +26,29 @@ def validate_file_path(file_path: str, allowed_base_dir: Optional[str] = None) -
     if not file_path:
         raise FileProcessingException("文件路径为空")
     
-    # 规范化路径，解析 .. 和 . 等符号
-    normalized_path = Path(file_path).resolve()
-    
-    # 确定允许的基础目录
-    if allowed_base_dir is None:
-        # 检查路径是否在系统临时目录中
+    path_obj = Path(file_path)
+    if allowed_base_dir is not None:
+        base_dir = Path(allowed_base_dir).resolve()
+        normalized_path = (base_dir / path_obj).resolve() if not path_obj.is_absolute() else path_obj.resolve()
+    else:
+        base_dir_upload = Path(settings.UPLOAD_DIR).resolve()
         temp_dir = Path(tempfile.gettempdir()).resolve()
+        if not path_obj.is_absolute():
+            normalized_path = (base_dir_upload.parent / path_obj).resolve()
+        else:
+            normalized_path = path_obj.resolve()
         try:
-            # 如果路径在临时目录中，允许临时目录
             normalized_path.relative_to(temp_dir)
-            allowed_base_dir = str(temp_dir)
+            base_dir = temp_dir
         except ValueError:
-            # 不在临时目录中，使用默认的UPLOAD_DIR
-            allowed_base_dir = settings.UPLOAD_DIR
+            base_dir = base_dir_upload
     
-    # 规范化基础目录
-    base_dir = Path(allowed_base_dir).resolve()
-    
-    # 确保基础目录存在
     if not base_dir.exists():
         raise FileProcessingException(f"基础目录不存在: {base_dir}")
     
-    # 检查路径是否在允许的目录内
     try:
-        # 使用relative_to检查路径是否在基础目录内
         normalized_path.relative_to(base_dir)
     except ValueError:
-        # 路径不在基础目录内，可能是路径遍历攻击
         raise FileProcessingException(
             f"文件路径不安全: 路径 '{file_path}' 不在允许的目录 '{base_dir}' 内"
         )

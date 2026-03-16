@@ -8,7 +8,10 @@ from app.database import get_db
 from app.core.file_processor.processor import FileProcessor
 from app.core.similarity.service import SimilarityService
 from app.models.history_document import HistoryDocument
+from app.models.llm_config import UserLLMConfig
 from app.core.llm_integration.client import LLMClient
+from app.config import settings
+from app.utils.api_key_crypto import decrypt_api_key
 from app.utils.logger import get_logger
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
@@ -74,8 +77,8 @@ async def batch_check_similarity(
         try:
             content = await file.read()
             file_size = len(content)
-            file.file.seek(0)  # 重置文件指针
-        except:
+        except Exception as e:
+            logger.warning(f"读取文件失败 {getattr(file, 'filename', '')}: {e}")
             continue
         
         MAX_SIZE = 100 * 1024 * 1024  # 100MB
@@ -109,19 +112,9 @@ async def batch_check_similarity(
         
         try:
             # 解析文档内容
-            if file.filename.endswith(".docx"):
-                new_text = await asyncio.get_event_loop().run_in_executor(
-                    executor, file_processor.parse_docx_content, content, 5
-                )
-            elif file.filename.endswith(".doc"):
-                new_text = await asyncio.get_event_loop().run_in_executor(
-                    executor, file_processor.parse_doc_content, content, 5
-                )
-            else:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="不支持的文件格式，仅支持.doc和.docx文件"
-                )
+            new_text = await asyncio.get_event_loop().run_in_executor(
+                executor, file_processor.parse_file_content, content, file.filename, 5
+            )
             
             if not history_docs:
                 result.total_docs_checked = 0
@@ -195,8 +188,8 @@ async def batch_score(
         try:
             content = await file.read()
             file_size = len(content)
-            file.file.seek(0)  # 重置文件指针
-        except:
+        except Exception as e:
+            logger.warning(f"读取文件失败 {getattr(file, 'filename', '')}: {e}")
             continue
         
         MAX_SIZE = 100 * 1024 * 1024  # 100MB
@@ -226,7 +219,24 @@ async def batch_score(
     参考文献 	 10 	 1篇1分；格式不正确，扣1分；没有引用，扣1分；5年前的大于5篇，扣1分；外文小于等于3篇，扣1分；
     """
     
-    llm_client = LLMClient()
+    llm_config = db.query(UserLLMConfig).filter(
+        UserLLMConfig.user_id == 1,
+        UserLLMConfig.is_active == True
+    ).first()
+    if llm_config:
+        api_key = decrypt_api_key(llm_config.api_key, settings.SECRET_KEY) or llm_config.api_key
+        llm_client = LLMClient(
+            api_key=api_key,
+            api_base=llm_config.api_base,
+            model=llm_config.model,
+            timeout=llm_config.timeout,
+            max_retries=llm_config.max_retries,
+            request_interval_seconds=getattr(llm_config, "request_interval_seconds", None)
+        )
+    else:
+        llm_client = LLMClient()
+    
+    request_interval = getattr(settings, "LLM_REQUEST_INTERVAL_SECONDS", 2.0)
     
     # 处理每个文件
     async def process_file(file_info):
@@ -238,21 +248,10 @@ async def batch_score(
         
         try:
             # 解析文档内容
-            if file.filename.endswith(".docx"):
-                text = await asyncio.get_event_loop().run_in_executor(
-                    executor, file_processor.parse_docx_content, content, 5
-                )
-            elif file.filename.endswith(".doc"):
-                text = await asyncio.get_event_loop().run_in_executor(
-                    executor, file_processor.parse_doc_content, content, 5
-                )
-            else:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="不支持的文件格式，仅支持.doc和.docx文件"
-                )
-            
-            # 构建评分提示词
+            text = await asyncio.get_event_loop().run_in_executor(
+                executor, file_processor.parse_file_content, content, file.filename, 5
+            )
+            text_preview = text[:8000]
             prompt = f"""
             请你作为一名专业的论文评分专家，根据以下评分标准对提供的论文进行评分：
             
@@ -260,7 +259,7 @@ async def batch_score(
             {default_criteria}
             
             论文内容：
-            {text[:8000]}  # 限制长度，避免超过token限制
+            {text_preview}
             
             请按照以下格式输出评分结果：
             1. 总得分：[0-100之间的数字]
@@ -279,10 +278,12 @@ async def batch_score(
                 "role": "user",
                 "content": prompt
             }
-            response_content = await llm_client._call_api([system_message, user_message], temperature=0.7)
+            response_content = await llm_client.call_api([system_message, user_message], temperature=0.7)
             
             if not response_content:
                 raise Exception("Empty response from LLM")
+            
+            await asyncio.sleep(request_interval)
             
             # 提取总得分
             import re
@@ -307,8 +308,8 @@ async def batch_score(
         
         return result
     
-    # 并行处理所有文件（限制并发数，避免过载）
-    semaphore = asyncio.Semaphore(3)  # 最多3个并发
+    # 串行处理并加请求间隔，避免触发 API 限流
+    semaphore = asyncio.Semaphore(1)
     
     async def process_with_semaphore(file_info):
         async with semaphore:

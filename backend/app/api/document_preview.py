@@ -5,14 +5,15 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
 from app.database import get_db
-from app.models.user import User
 from app.models.submission import SubmissionVersion
 from app.models.teacher_document import TeacherDocument
 from app.core.document_converter.converter import DocumentConverter
 from app.models.grading import GradingResult, BatchGradingResult
+from app.utils.logger import get_logger
 import json
 
 router = APIRouter(prefix="/api/document", tags=["document"])
+logger = get_logger("document_preview")
 
 
 @router.get("/submissions/{version_id}/preview", response_class=HTMLResponse)
@@ -28,13 +29,7 @@ async def preview_submission(
             detail="Submission version not found"
         )
     
-    # 检查权限
     submission = version.submission
-    if None.value == "student" and submission.student_id != 1:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied"
-        )
     
     # 获取批注（如果有批改结果）
     annotations = []
@@ -56,7 +51,8 @@ async def preview_submission(
                         'reason': reason
                     })
                     para_idx += 1
-        except:
+        except Exception as e:
+            logger.debug(f"解析批注JSON失败: {e}")
             pass
     
     # 转换为HTML
@@ -94,13 +90,7 @@ async def get_document_sections(
             detail="Submission version not found"
         )
     
-    # 检查权限
     submission = version.submission
-    if None.value == "student" and submission.student_id != 1:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied"
-        )
     
     # 提取章节
     from app.core.metadata_extractor.extractor import MetadataExtractor
@@ -265,7 +255,8 @@ async def preview_batch_result(
                         'reason': reason
                     })
                     para_idx += 1
-        except:
+        except Exception as e:
+            logger.debug(f"解析批注JSON失败: {e}")
             pass
 
     # 转换为HTML

@@ -31,7 +31,6 @@ class Submission(Base):
     
     # Relationships
     assignment = relationship("Assignment", back_populates="submissions")
-    # 已移除 student 关系
     versions = relationship("SubmissionVersion", back_populates="submission", cascade="all, delete-orphan", order_by="SubmissionVersion.version")
     grading_result = relationship("GradingResult", back_populates="submission", uselist=False)
 

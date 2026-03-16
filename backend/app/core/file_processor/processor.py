@@ -2,10 +2,12 @@
 File processing utilities for handling uploaded documents
 """
 import os
+import re
 import aiofiles
 import zipfile
 import tempfile
 import hashlib
+import subprocess
 from pathlib import Path
 from typing import Optional, Tuple
 from docx import Document
@@ -21,7 +23,7 @@ class FileProcessor:
         self.upload_dir.mkdir(parents=True, exist_ok=True)
     
     async def save_file(self, file_content: bytes, filename: str, subfolder: str = "") -> str:
-        """Save uploaded file to disk"""
+        """Save uploaded file to disk, converting .doc to .docx if needed"""
         import re
         import os
         # 清理文件名，移除路径分隔符和非法字符
@@ -31,14 +33,29 @@ class FileProcessor:
             safe_filename = os.path.basename(safe_filename)
         # 移除其他非法字符
         safe_filename = re.sub(r'[<>:"|?*]', '_', safe_filename)
-        
+
         folder = self.upload_dir / subfolder
         folder.mkdir(parents=True, exist_ok=True)
-        
+
+        # 检查是否为 .doc 文件，如果是则转换为 .docx
+        if safe_filename.lower().endswith('.doc'):
+            try:
+                print(f"检测到 .doc 文件，正在转换为 .docx: {safe_filename}")
+                # 转换为 .docx 内容
+                converted_content = self.doc_to_docx(file_content, safe_filename)
+                # 修改文件名扩展名
+                name_without_ext = safe_filename.rsplit('.', 1)[0]
+                safe_filename = f"{name_without_ext}.docx"
+                file_content = converted_content
+                print(f"转换完成，新文件名: {safe_filename}")
+            except Exception as e:
+                print(f"转换失败，将保存原始 .doc 文件: {str(e)}")
+                # 转换失败时仍保存原始文件
+
         file_path = folder / safe_filename
         async with aiofiles.open(file_path, 'wb') as f:
             await f.write(file_content)
-        
+
         return str(file_path)
     
     def validate_file(self, filename: str, file_size: int) -> tuple[bool, Optional[str]]:
@@ -105,7 +122,107 @@ class FileProcessor:
             return False, "文件不是有效的ZIP格式，无法识别为DOCX文件"
         except Exception as e:
             return False, f"DOCX文件验证失败: {str(e)}"
-    
+
+    def doc_to_docx(self, doc_content: bytes, filename: str = "temp.doc") -> bytes:
+        """
+        使用 LibreOffice 将 .doc 文件转换为 .docx 格式
+        基于测试脚本优化，增加更详细的错误处理和调试信息
+        注意：此方法在并发环境下需要顺序执行以避免LibreOffice冲突
+
+        Args:
+            doc_content: .doc 文件的字节内容
+            filename: 原始文件名（用于临时文件命名）
+
+        Returns:
+            转换后的 .docx 文件字节内容
+
+        Raises:
+            ValueError: 转换失败时抛出
+        """
+        # 创建临时目录
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+
+            # 清理文件名，确保不包含非法字符
+            safe_filename = re.sub(r'[<>:"|?*]', '_', filename)
+            if '/' in safe_filename or '\\' in safe_filename:
+                safe_filename = os.path.basename(safe_filename)
+
+            # 保存输入文件
+            input_file = temp_path / safe_filename
+            input_file.write_bytes(doc_content)
+
+            # 显示文件信息
+            input_size_mb = len(doc_content) / 1024 / 1024
+            print(f"DOC转换: 处理文件 {safe_filename}, 大小: {input_size_mb:.2f} MB")
+
+            # 设置输出目录
+            output_dir = temp_path / "converted"
+            output_dir.mkdir()
+
+            # 构建转换命令
+            cmd = [
+                'soffice',
+                '--headless',
+                '--convert-to', 'docx',
+                '--outdir', str(output_dir),
+                str(input_file)
+            ]
+
+            try:
+                print(f"DOC转换: 执行命令: {' '.join(cmd)}")
+
+                # 执行转换，设置3分钟超时时间
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding='utf-8',
+                    errors='ignore',
+                    timeout=180  # 3分钟超时
+                )
+
+                # 检查命令执行结果
+                if result.returncode != 0:
+                    error_msg = result.stderr or result.stdout or "未知错误"
+                    print(f"DOC转换失败: LibreOffice 返回码 {result.returncode}")
+                    if result.stdout:
+                        print(f"DOC转换输出: {result.stdout[:300]}...")
+                    if result.stderr:
+                        print(f"DOC转换错误: {result.stderr[:300]}...")
+                    raise ValueError(f"LibreOffice 转换失败: {error_msg}")
+
+                # 检查输出文件
+                expected_output = output_dir / f"{input_file.stem}.docx"
+                if not expected_output.exists():
+                    print(f"DOC转换: 未找到输出文件 {expected_output}")
+                    # 列出输出目录内容进行调试
+                    print(f"DOC转换: 输出目录内容: {list(output_dir.glob('*'))}")
+                    raise ValueError("转换完成但未找到输出文件")
+
+                # 读取转换后的文件
+                docx_content = expected_output.read_bytes()
+                output_size_mb = len(docx_content) / 1024 / 1024
+
+                if len(docx_content) == 0:
+                    raise ValueError("转换后的文件为空")
+
+                # 转换成功，显示统计信息
+                ratio = output_size_mb / input_size_mb if input_size_mb > 0 else 0
+                print(f"DOC转换成功: 输出文件 {expected_output.name}, 大小: {output_size_mb:.2f} MB, 变化: {ratio:.1%}")
+
+                return docx_content
+
+            except subprocess.TimeoutExpired:
+                print(f"DOC转换超时: 文件 {safe_filename} 超过3分钟")
+                raise ValueError("文档转换超时（超过3分钟），文件可能过大或过于复杂，请尝试简化文档或分批处理")
+            except FileNotFoundError:
+                print("DOC转换错误: 未找到 LibreOffice (soffice)")
+                raise ValueError("未找到 LibreOffice (soffice)，请安装 LibreOffice 或确保它在系统 PATH 中。或者将 DOC 文件转换为 DOCX 格式后再上传。")
+            except Exception as e:
+                print(f"DOC转换异常: {str(e)}")
+                raise ValueError(f"文档转换失败: {str(e)}")
+
     def read_docx(self, file_path: str) -> Document:
         """Read a DOCX file"""
         from pathlib import Path
@@ -142,26 +259,16 @@ class FileProcessor:
     
     def read_document(self, file_path: str):
         """
-        根据文件扩展名读取文档（支持 .docx 和 .doc）
-        
+        读取文档（现在所有文件都应为 .docx 格式）
+
         Args:
             file_path: 文件路径
-            
+
         Returns:
-            .docx 文件返回 Document 对象，.doc 文件返回文本内容字符串
+            Document 对象
         """
-        from app.utils.path_validator import safe_read_file
-        
-        file_path_lower = file_path.lower()
-        if file_path_lower.endswith('.docx'):
-            return self.read_docx(file_path)
-        elif file_path_lower.endswith('.doc'):
-            # .doc 文件无法返回 Document 对象，返回文本内容
-            # 使用安全的文件读取方法
-            content = safe_read_file(file_path)
-            return self.parse_doc_content(content, start_from_page=1)
-        else:
-            raise ValueError(f"不支持的文件格式: {file_path}，仅支持 .doc 和 .docx 格式")
+        # 现在所有保存的文件都是 .docx 格式，直接读取
+        return self.read_docx(file_path)
     
     def get_start_paragraph_from_page(self, file_path: str, start_from_page: int) -> int:
         """
@@ -222,57 +329,20 @@ class FileProcessor:
         except Exception as e:
             raise ValueError(f"提取Word文档文本失败: {str(e)}")
     
-    def extract_text_from_doc(self, file_path: str, start_from_page: int = 1) -> str:
-        """
-        Extract plain text from DOC file
-        
-        Args:
-            file_path: Path to the DOC file
-            start_from_page: Start extracting from this page (1-indexed)
-        """
-        from app.utils.path_validator import safe_read_file
-        import tempfile
-        
-        try:
-            # 检查是否为临时文件，如果是则允许临时目录
-            temp_dir = tempfile.gettempdir()
-            file_path_obj = Path(file_path)
-            if str(file_path_obj.resolve()).startswith(str(Path(temp_dir).resolve())):
-                # 临时文件，允许临时目录
-                content = safe_read_file(file_path, allowed_base_dir=temp_dir)
-            else:
-                # 普通文件，使用默认验证（允许uploads目录）
-                content = safe_read_file(file_path)
-            return self.parse_doc_content(content, start_from_page=start_from_page)
-        except FileNotFoundError as e:
-            raise ValueError(f"文件不存在: {str(e)}")
-        except Exception as e:
-            raise ValueError(f"提取DOC文档文本失败: {str(e)}")
     
     def extract_text_from_document(self, file_path: str, start_from_page: int = 1) -> str:
         """
-        根据文件扩展名提取文本（支持 .docx 和 .doc）
-        
+        提取文档文本（现在所有文件都应为 .docx 格式）
+
         Args:
             file_path: 文件路径
             start_from_page: 起始页码（从1开始）
-            
+
         Returns:
             提取的文本内容
         """
-        file_path_lower = file_path.lower()
-        try:
-            if file_path_lower.endswith('.docx'):
-                return self.extract_text_from_docx(file_path, start_from_page)
-            elif file_path_lower.endswith('.doc'):
-                return self.extract_text_from_doc(file_path, start_from_page)
-            else:
-                raise ValueError(f"不支持的文件格式: {file_path}，仅支持 .doc 和 .docx 格式")
-        except (FileNotFoundError, ValueError) as e:
-            # 重新抛出文件不存在或格式错误
-            raise
-        except Exception as e:
-            raise ValueError(f"提取文档文本失败: {str(e)}")
+        # 现在所有保存的文件都是 .docx 格式，直接提取
+        return self.extract_text_from_docx(file_path, start_from_page)
     
     def parse_docx_content(self, content: bytes, start_from_page: int = 1) -> str:
         """
@@ -327,78 +397,38 @@ class FileProcessor:
             else:
                 raise ValueError(f"DOCX解析失败: {error_msg}")
     
-    def parse_doc_content(self, content: bytes, start_from_page: int = 5) -> str:
-        """
-        Parse DOC file content from bytes (按照word_check系统的实现方式)
-        
-        Args:
-            content: DOC file content as bytes
-            start_from_page: Start parsing from this page (1-indexed, default 5)
-        
-        Returns:
-            Extracted text content
-        """
-        try:
-            import textract
-            from app.utils.logger import get_logger
-            logger = get_logger("file_processor")
-            
-            
-            # 使用tempfile创建临时文件，自动处理文件路径和删除
-            with tempfile.NamedTemporaryFile(suffix=".doc", delete=False) as temp_file:
-                temp_file.write(content)
-                temp_file_path = temp_file.name
-            
-            try:
-                # 使用textract解析doc文件，只使用utf-8编码，提高速度
-                text = textract.process(temp_file_path, encoding='utf-8', method='antiword').decode('utf-8', errors='ignore')
-                
-                # 处理文本，从第start_from_page页开始
-                # 由于textract无法直接获取页码，我们使用字符数来近似估算
-                # 假设平均每页有3000个字符（可根据实际情况调整）
-                chars_per_page = 3000
-                start_char = (start_from_page - 1) * chars_per_page
-                
-                # 如果文本长度超过start_char，从start_char开始截取
-                if len(text) > start_char:
-                    text = text[start_char:]
-                
-                # 移除多余的空白字符
-                text = '\n'.join([line.strip() for line in text.splitlines() if line.strip()])
-                
-                return text
-            finally:
-                # 确保临时文件被删除
-                if os.path.exists(temp_file_path):
-                    os.remove(temp_file_path)
-        except Exception as e:
-            from app.utils.logger import get_logger
-            logger = get_logger("file_processor")
-            logger.warning(f"解析DOC文件失败: {str(e)}", exc_info=True)
-            
-            # 如果解析失败，返回唯一标识符，避免所有失败的DOC文件都返回相同内容
-            # 使用唯一标识符+文件哈希，确保每个失败的DOC文件返回不同的内容
-            file_hash = hashlib.md5(content[:1000]).hexdigest()  # 使用前1000字节生成哈希
-            return f"[DOC文件解析失败，唯一ID: {file_hash}]"
     
     def parse_file_content(self, content: bytes, filename: str, start_from_page: int = 5) -> str:
         """
-        根据文件扩展名选择合适的解析方法（统一入口）
-        
+        解析文件内容（统一入口）
+        支持 .doc 和 .docx 格式，.doc 格式会先转换为 .docx
+
         Args:
             content: 文件内容字节
             filename: 文件名
             start_from_page: 起始页码（默认第5页，与word_check保持一致）
-        
+
         Returns:
             提取的文本内容
         """
-        if filename.lower().endswith('.docx'):
-            return self.parse_docx_content(content, start_from_page)
-        elif filename.lower().endswith('.doc'):
-            return self.parse_doc_content(content, start_from_page)
-        else:
-            raise ValueError(f"不支持的文件格式: {filename}，仅支持.doc和.docx格式")
+        # 检查文件格式，如果是 .doc 格式先转换为 .docx
+        if filename.lower().endswith('.doc'):
+            try:
+                # 确保只使用文件名，不包含路径
+                safe_filename = os.path.basename(filename)
+                print(f"快速查重: 检测到DOC文件 {safe_filename}，开始转换为DOCX...")
+                content = self.doc_to_docx(content, safe_filename)
+                print(f"快速查重: DOC文件 {safe_filename} 转换完成")
+            except Exception as e:
+                # 如果LibreOffice不可用，提供明确的错误信息
+                error_msg = str(e)
+                if "LibreOffice" in error_msg or "soffice" in error_msg or "FileNotFoundError" in str(type(e)):
+                    raise ValueError(f"DOC文件处理失败: 系统未安装LibreOffice。请安装LibreOffice或将DOC文件转换为DOCX格式后再上传。")
+                else:
+                    raise ValueError(f"DOC文件转换为DOCX失败: {error_msg}")
+
+        # 解析转换后的 .docx 内容
+        return self.parse_docx_content(content, start_from_page)
     
     
     def extract_tables_from_docx(self, file_path: str) -> list:

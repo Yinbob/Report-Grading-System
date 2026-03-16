@@ -23,6 +23,7 @@ class UserLLMConfig(Base):
     model = Column(String, nullable=False, default="deepseek-chat")
     timeout = Column(Integer, default=60)
     max_retries = Column(Integer, default=3)
+    request_interval_seconds = Column(Integer, default=2, nullable=True)
     
     # Provider info (for UI display)
     provider_name = Column(String, default="DeepSeek")  # DeepSeek, OpenAI, etc.

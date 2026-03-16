@@ -57,16 +57,9 @@ class WorkflowManager:
                 # Save old score before resetting
                 old_score = grading_result.total_score
                 
-                # Reset scores to 0 (will be updated by auto-grading)
+                # Reset scores (只重置动态评分相关字段，固定字段保留但不使用)
                 grading_result.total_score = 0.0
-                grading_result.score_terminology = 0.0
-                grading_result.score_history = 0.0
-                grading_result.score_theory = 0.0
-                grading_result.score_application = 0.0
-                grading_result.score_trends = 0.0
-                grading_result.score_references = 0.0
-                grading_result.score_structure = 0.0
-                grading_result.score_language = 0.0
+                grading_result.manual_scores_json = None
                 grading_result.confidence_score = None
                 grading_result.ai_analysis_json = None
                 grading_result.improvement_suggestions = None
@@ -91,24 +84,29 @@ class WorkflowManager:
         grading_result: GradingResult,
         ai_result: dict
     ) -> GradingResult:
-        """Complete automatic grading"""
-        # Update scores
+        """Complete automatic grading - 使用动态评分系统"""
+        import json
+        
+        # 将详细评分结果保存到 manual_scores_json（动态评分）
         detailed_scores = ai_result.get('detailed_scores', {})
+        manual_scores = {}
         
-        grading_result.score_terminology = detailed_scores.get('terminology', {}).get('score', 0)
-        grading_result.score_history = detailed_scores.get('history', {}).get('score', 0)
-        grading_result.score_theory = detailed_scores.get('theory', {}).get('score', 0)
-        grading_result.score_application = detailed_scores.get('application', {}).get('score', 0)
-        grading_result.score_trends = detailed_scores.get('trends', {}).get('score', 0)
-        grading_result.score_references = detailed_scores.get('references', {}).get('score', 0)
-        grading_result.score_structure = detailed_scores.get('structure', {}).get('score', 0)
-        grading_result.score_language = detailed_scores.get('language', {}).get('score', 0)
+        # 将 detailed_scores 转换为 manual_scores_json 格式
+        for section_type, score_info in detailed_scores.items():
+            if isinstance(score_info, dict):
+                manual_scores[section_type] = {
+                    'score': score_info.get('score', 0.0),
+                    'max_score': score_info.get('max_score', 10.0),
+                    'comment': score_info.get('suggestion', ''),
+                    'deduction': score_info.get('deduction', 0.0),
+                    'reason': score_info.get('reason', '')
+                }
         
+        # 保存动态评分结果
+        grading_result.manual_scores_json = json.dumps(manual_scores, ensure_ascii=False)
         grading_result.total_score = ai_result.get('total_score', 0)
         grading_result.improvement_suggestions = ai_result.get('improvement_suggestions', '')
         grading_result.confidence_score = ai_result.get('confidence_score', 0.5)
-        
-        import json
         grading_result.ai_analysis_json = json.dumps(ai_result.get('ai_analysis', {}), ensure_ascii=False)
         
         # Record history
@@ -175,32 +173,10 @@ class WorkflowManager:
             # 累加总分（简单相加，不考虑权重）
             total_score += score
         
-        # 保存动态评分结果到JSON
+        # 保存动态评分结果到JSON（不再更新固定字段）
         grading_result.manual_scores_json = json.dumps(manual_scores, ensure_ascii=False)
         grading_result.total_score = total_score
         grading_result.overall_comment = overall_comment
-        
-        # 为了向后兼容，也更新旧的固定字段（如果scores中包含这些字段）
-        # 这允许旧的前端代码继续工作
-        legacy_mapping = {
-            'terminology': 'score_terminology',
-            'history': 'score_history',
-            'theory': 'score_theory',
-            'application': 'score_application',
-            'trends': 'score_trends',
-            'references': 'score_references',
-            'structure': 'score_structure',
-            'language': 'score_language'
-        }
-        
-        for legacy_key, model_field in legacy_mapping.items():
-            if legacy_key in scores:
-                score_info = scores[legacy_key]
-                if isinstance(score_info, dict):
-                    score = score_info.get('score', 0.0)
-                else:
-                    score = float(score_info) if score_info is not None else 0.0
-                setattr(grading_result, model_field, score)
         
         # Record history
         history = GradingHistory(
@@ -217,35 +193,3 @@ class WorkflowManager:
         
         return grading_result
     
-    def publish_result(self, grading_result: GradingResult) -> GradingResult:
-        """Publish grading result to student"""
-        from datetime import datetime
-        
-        grading_result.is_published = True
-        grading_result.published_at = datetime.utcnow()
-        
-        # Update submission status
-        submission = grading_result.submission
-        submission.status = SubmissionStatus.GRADED
-        
-        # Record history
-        history = GradingHistory(
-            grading_result_id=grading_result.id,
-            action="publish",
-            new_score=grading_result.total_score,
-            comment="批改结果已发布"
-        )
-        self.db.add(history)
-        
-        self.db.commit()
-        self.db.refresh(grading_result)
-        
-        return grading_result
-    
-    def request_revision(self, submission: Submission) -> Submission:
-        """Request student to revise"""
-        submission.status = SubmissionStatus.NEED_REVISION
-        self.db.commit()
-        self.db.refresh(submission)
-        return submission
-

@@ -43,8 +43,20 @@ def setup_logger(
         datefmt='%Y-%m-%d %H:%M:%S'
     )
     
-    # 控制台处理器 - 输出到终端
-    console_handler = logging.StreamHandler(sys.stdout)
+    # 控制台处理器 - 输出到终端，每次写入后 flush 避免在 uvicorn 子进程里被缓冲
+    class FlushStreamHandler(logging.StreamHandler):
+        def emit(self, record):
+            super().emit(record)
+            if self.stream and hasattr(self.stream, "flush"):
+                self.stream.flush()
+
+    console_handler = FlushStreamHandler(sys.stdout)
+    # 在Windows上强制使用UTF-8编码避免编码问题
+    if hasattr(console_handler.stream, 'reconfigure'):
+        try:
+            console_handler.stream.reconfigure(encoding='utf-8')
+        except Exception:
+            pass  # 如果不支持reconfigure，跳过
     # 控制台显示与日志级别相同的日志（从配置的log_level开始）
     console_handler.setLevel(getattr(logging, log_level.upper(), logging.INFO))
     console_handler.setFormatter(formatter)
@@ -69,9 +81,10 @@ def setup_logger(
     return logger
 
 
-# 创建默认日志记录器
+# 创建默认日志记录器（使用配置的 LOG_LEVEL，确保 INFO 的模型输入/输出在终端可见）
 default_logger = setup_logger(
     name="course_grading",
+    log_level=getattr(settings, "LOG_LEVEL", "INFO"),
     log_file=str(Path(settings.UPLOAD_DIR) / "logs" / "app.log") if hasattr(settings, 'UPLOAD_DIR') else None
 )
 

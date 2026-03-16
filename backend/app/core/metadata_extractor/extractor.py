@@ -6,7 +6,6 @@ import json
 from typing import Dict, Optional, List
 from docx import Document
 from app.core.file_processor.processor import FileProcessor
-from app.core.document_structure.document_processor import DocumentProcessor
 from app.utils.logger import get_logger
 
 logger = get_logger("metadata_extractor")
@@ -14,141 +13,386 @@ logger = get_logger("metadata_extractor")
 
 class MetadataExtractor:
     """Extract metadata from documents"""
-    
+
     def __init__(self):
         self.file_processor = FileProcessor()
+        # 缓存已提取的文件名元数据，避免重复调用
+        self._filename_cache = {}
     
-    async def extract_from_filename(self, filename: str) -> Dict:
+    def extract_from_filename(self, filename: str) -> Dict:
         """
-        从文件名提取元数据，使用大模型
+        从文件名提取元数据，使用规则提取
+
+        文件名格式：课程名[分隔符]学号[分隔符]姓名[分隔符]报告题目
+        分隔符可以是：-、_、空格，或者连着（无分隔符）
+
+        Args:
+            filename: 文件名（不含扩展名）
+
+        Returns:
+            包含元数据的字典
+        """
+        # 检查缓存
+        if filename in self._filename_cache:
+            logger.debug(f"使用缓存的文件名元数据: {filename}")
+            return self._filename_cache[filename]
+
+        # 提取元数据
+        try:
+            result = self._extract_with_rules(filename)
+            # 缓存结果
+            self._filename_cache[filename] = result
+            return result
+        except Exception as e:
+            logger.warning(f"使用规则提取文件名信息失败: {str(e)}")
+            # 缓存失败结果，避免重复失败
+            failed_result = {}
+            self._filename_cache[filename] = failed_result
+            return failed_result
+    
+    def _extract_with_rules(self, filename: str) -> Dict:
+        """
+        使用规则从文件名提取元数据
+
+        文件名格式分析：
+        - 尝试按分隔符(-、_、空格)分割
+        - 如果没有分隔符，尝试按模式匹配
+        - 学号通常是纯数字，长度在8-15位之间
+        - 课程名和报告题目通常包含中文字符
+        - 学生姓名通常是2-4个中文字符
         
         Args:
-            filename: 文件名
+            filename: 文件名（不含扩展名）
         
         Returns:
             包含元数据的字典
         """
         try:
-            return await self._extract_with_llm(filename)
-        except Exception as e:
-            logger.warning(f"使用大模型提取文件名信息失败: {str(e)}")
-            return {}
-    
-    async def _extract_with_llm(self, filename: str) -> Dict:
-        """
-        使用大模型从文件名提取元数据
-        
-        Args:
-            filename: 文件名
-        
-        Returns:
-            包含元数据的字典，如果提取失败返回空字典
-        """
-        from app.core.llm_integration.client import LLMClient
-        from app.config import settings
-        
-        try:
-            # 使用文件名提取专用配置，如果未配置则使用默认配置
-            llm_client = LLMClient(
-                api_key=settings.LLM_FILENAME_EXTRACT_API_KEY or settings.LLM_API_KEY,
-                api_base=settings.LLM_FILENAME_EXTRACT_API_BASE or settings.LLM_API_BASE,
-                model=settings.LLM_FILENAME_EXTRACT_MODEL or settings.LLM_MODEL,
-                timeout=settings.LLM_FILENAME_EXTRACT_TIMEOUT or settings.LLM_TIMEOUT,
-                max_retries=settings.LLM_FILENAME_EXTRACT_MAX_RETRIES or settings.LLM_MAX_RETRIES
-            )
-            
-            prompt = f"""请从以下文件名中提取信息，并以JSON格式输出。
+            # 去除文件扩展名
+            if '.' in filename:
+                filename = filename.rsplit('.', 1)[0]
 
-文件名：{filename}
+            result = {
+                'course_name': '',
+                'student_id': '',
+                'student_name': '',
+                'assignment_title': ''
+            }
 
-请提取以下信息：
-1. course_name（课程名）
-2. student_id（学号，通常是数字）
-3. student_name（学生姓名）
-4. assignment_title（报告题目名，去除文件扩展名）
+            # 尝试按分隔符分割
+            parts = []
+            if '-' in filename:
+                parts = filename.split('-')
+            elif '_' in filename:
+                parts = filename.split('_')
+            elif ' ' in filename:
+                parts = filename.split(' ')
+            else:
+                # 没有明显分隔符，尝试智能分割
+                parts = self._smart_split_filename(filename)
 
-要求：
-- 如果某个字段无法确定，请设置为null
-- 必须输出有效的JSON格式
-- 不要添加任何前缀或后缀文字
-- 直接输出JSON对象，格式如下：
-{{"course_name": "课程名", "student_id": "学号", "student_name": "姓名", "assignment_title": "报告题目"}}
-
-请直接输出JSON："""
-
-            messages = [
-                {
-                    "role": "system",
-                    "content": "你是一个专业的文档处理助手，擅长从文件名中提取结构化信息。请严格按照要求输出JSON格式。"
-                },
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-            ]
-            
-            response = await llm_client._call_api(messages, temperature=0.1)
-            
-            if not response:
-                return {}
-            
-            # 尝试解析JSON响应
-            import json
-            # 移除可能的markdown代码块标记
-            response = response.strip()
-            if response.startswith("```"):
-                # 提取代码块中的内容
-                import re
-                json_match = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', response, re.DOTALL)
-                if json_match:
-                    response = json_match.group(1)
+            if len(parts) >= 4:
+                # 假设格式：课程名-学号-姓名-报告题目
+                result['course_name'] = parts[0].strip()
+                result['student_id'] = self._extract_student_id(parts[1].strip())
+                result['student_name'] = parts[2].strip()
+                result['assignment_title'] = '-'.join(parts[3:]).strip() if len(parts) > 3 else parts[3].strip()
+            elif len(parts) == 3:
+                # 可能是：课程名-学号-姓名+报告题目 或者 课程名+学号-姓名-报告题目
+                # 尝试识别学号
+                for i, part in enumerate(parts):
+                    student_id = self._extract_student_id(part.strip())
+                    if student_id:
+                        if i == 0:
+                            # 学号在前：学号-姓名-课程名+报告题目
+                            result['student_id'] = student_id
+                            result['student_name'] = parts[1].strip() if len(parts) > 1 else None
+                            result['course_name'] = parts[2].strip() if len(parts) > 2 else None
+                        elif i == 1:
+                            # 课程名-学号-姓名+报告题目
+                            result['course_name'] = parts[0].strip()
+                            result['student_id'] = student_id
+                            result['student_name'] = parts[2].strip() if len(parts) > 2 else None
+                        break
                 else:
-                    # 如果没有代码块标记，尝试直接提取JSON
-                    json_match = re.search(r'\{.*\}', response, re.DOTALL)
-                    if json_match:
-                        response = json_match.group(0)
-            
-            # 解析JSON
-            try:
-                metadata = json.loads(response)
-                # 验证字段
-                result = {}
-                if 'course_name' in metadata:
-                    result['course_name'] = metadata['course_name']
-                if 'student_id' in metadata:
-                    result['student_id'] = metadata['student_id']
-                if 'student_name' in metadata:
-                    result['student_name'] = metadata['student_name']
-                if 'assignment_title' in metadata:
-                    result['assignment_title'] = metadata['assignment_title']
-                
-                logger.debug(f"大模型成功提取文件名信息: {result}")
-                return result
-            except json.JSONDecodeError as e:
-                logger.warning(f"大模型返回的JSON格式无效: {response[:200]}")
-                return {}
-                
+                    # 没有找到学号，按默认顺序分配
+                    result['course_name'] = parts[0].strip()
+                    result['student_name'] = parts[1].strip()
+                    result['assignment_title'] = parts[2].strip()
+            elif len(parts) == 2:
+                # 可能是：课程名-学号+姓名 或者 姓名-报告题目
+                first_part = parts[0].strip()
+                second_part = parts[1].strip()
+
+                # 检查是否包含学号
+                student_id = self._extract_student_id(first_part) or self._extract_student_id(second_part)
+                if student_id:
+                    if self._extract_student_id(first_part):
+                        result['student_id'] = student_id
+                        result['student_name'] = second_part
+                    else:
+                        result['student_name'] = first_part
+                        result['student_id'] = student_id
+                else:
+                    # 没有学号，可能是课程名-报告题目
+                    result['course_name'] = first_part
+                    result['assignment_title'] = second_part
+            else:
+                # 只有一个部分，尝试从中提取信息
+                single_part = parts[0] if parts else filename
+                student_id = self._extract_student_id(single_part)
+                if student_id:
+                    result['student_id'] = student_id
+                    # 移除学号后剩下的可能是姓名或课程名
+                    remaining = single_part.replace(student_id, '').strip()
+                    if remaining:
+                        result['student_name'] = remaining
+                else:
+                    # 可能是课程名+报告题目连在一起
+                    result['course_name'] = single_part
+
+            # 清理和验证结果
+            for key in result:
+                if result[key]:
+                    result[key] = result[key].strip()
+                    if not result[key]:
+                        result[key] = ''
+
+            # 验证学号格式
+            if result['student_id'] and not self._is_valid_student_id(result['student_id']):
+                logger.warning(f"提取的学号格式不正确: {result['student_id']}")
+                result['student_id'] = ''
+
+            logger.debug(f"文件名规则提取成功: {result}")
+            return result
+
         except Exception as e:
-            logger.warning(f"使用大模型提取文件名信息时出错: {str(e)}")
+            logger.error(f"文件名规则提取过程中发生错误: {str(e)}")
             return {}
-    
-    async def _extract_report_title_from_filename(self, filename: str) -> Optional[str]:
+            
+    def _smart_split_filename(self, filename: str) -> list:
         """
-        从文件名中提取报告名称，使用大模型
-        
+        智能分割没有明显分隔符的文件名
+
         Args:
             filename: 文件名
+
+        Returns:
+            分割后的部分列表
+        """
+        # 尝试找到数字序列（可能是学号）
+        import re
+
+        # 匹配8-15位连续数字
+        number_pattern = r'\d{8,15}'
+        match = re.search(number_pattern, filename)
+
+        if match:
+            student_id = match.group()
+            start_pos = match.start()
+            end_pos = match.end()
+
+            # 分割为三部分：前、学号、后
+            prefix = filename[:start_pos].strip()
+            suffix = filename[end_pos:].strip()
+
+            parts = []
+            if prefix:
+                parts.append(prefix)
+            parts.append(student_id)
+            if suffix:
+                # 尝试进一步分割后缀（姓名+题目）
+                # 通常姓名是2-4个中文字符，然后是题目
+                suffix_parts = self._split_name_and_title(suffix)
+                parts.extend(suffix_parts)
+
+            return parts
+
+        # 如果没有找到数字序列，返回整个文件名作为一个部分
+        return [filename]
+
+    def _split_name_and_title(self, text: str) -> list:
+        """
+        将姓名和题目分离
+
+        Args:
+            text: 包含姓名和题目的文本
+
+        Returns:
+            [姓名, 题目] 列表
+        """
+        # 姓名通常是2-4个中文字符，后面跟着题目
+        # 常见的姓名长度：2-4个字符
+        import re
+
+        text = text.strip()
+        if not text:
+            return []
+
+        # 尝试不同的姓名长度，从最常见的开始尝试
+        for name_len in [3, 4, 2]:  # 优先尝试3个字符（最常见）
+            if len(text) >= name_len:
+                potential_name = text[:name_len]
+                # 检查是否都是中文字符
+                if all('\u4e00' <= c <= '\u9fff' for c in potential_name):
+                    remaining = text[name_len:].strip()
+                    if remaining:
+                        return [potential_name, remaining]
+                else:
+                        return [potential_name]
+
+        # 如果没找到合适的姓名分割，返回整个文本
+        return [text]
+
+    def _extract_student_id(self, text: str) -> str:
+        """
+        从文本中提取学号
+        
+        Args:
+            text: 待提取的文本
             
         Returns:
-            报告名称，如果无法提取则返回None
+            学号字符串，如果未找到返回None
         """
-        try:
-            metadata = await self._extract_with_llm(filename)
-            return metadata.get('assignment_title')
-        except Exception as e:
-            logger.warning(f"使用大模型提取报告标题失败: {str(e)}")
-            return None
+        import re
+
+        # 匹配8-15位连续数字
+        patterns = [
+            r'\d{8,15}',  # 纯数字
+            r'(\d{8,15})\D*$',  # 数字后可能跟其他字符
+        ]
+
+        for pattern in patterns:
+            match = re.search(pattern, text)
+            if match:
+                return match.group(1) if len(match.groups()) > 0 else match.group(0)
+
+        return ''
+
+    def _is_valid_student_id(self, student_id: str) -> bool:
+        """
+        验证学号格式是否有效
+
+        Args:
+            student_id: 学号字符串
+
+        Returns:
+            是否有效
+        """
+        if not student_id:
+            return False
+
+        # 学号应该主要是数字
+        if not student_id.replace('-', '').replace('_', '').isdigit():
+            return False
+
+        # 长度应该在8-15位之间
+        clean_id = student_id.replace('-', '').replace('_', '')
+        return 8 <= len(clean_id) <= 15
+
     
+    def _find_report_title_in_document_content(self, all_paragraphs: List[Dict]) -> Optional[str]:
+        """
+        在文档内容中搜索报告题目关键词，找到报告题目
+
+        Args:
+            all_paragraphs: 所有段落列表
+
+        Returns:
+            找到的报告题目，如果没找到返回None
+        """
+        # 报告题目关键词列表
+        title_keywords = [
+            "论文题目",
+            "作业题目",
+            "报告题目",
+            "实验题目",
+            "课程设计题目",
+            "毕业论文题目",
+            "论文标题",
+            "作业标题",
+            "报告标题",
+            "题目：",
+            "标题：",
+            "题目:",
+            "标题:"
+        ]
+
+        # 在前80段落中搜索关键词
+        search_limit = min(80, len(all_paragraphs))
+
+        for i in range(search_limit):
+            para = all_paragraphs[i]
+            text = para['text'].strip()
+
+            for keyword in title_keywords:
+                if keyword in text:
+                    # 找到关键词，提取后面的内容作为报告题目
+                    title_start = text.find(keyword) + len(keyword)
+                    title_content = text[title_start:].strip()
+
+                    # 如果当前段落没有足够内容，尝试下一段
+                    if not title_content and i + 1 < len(all_paragraphs):
+                        next_para = all_paragraphs[i + 1]
+                        title_content = next_para['text'].strip()
+
+                    # 清理标题内容（去除常见的分隔符和多余空格）
+                    if title_content:
+                        # 去除开头的标点符号
+                        title_content = re.sub(r'^[:：\s]+', '', title_content)
+                        # 去除结尾的换行符和多余空格
+                        title_content = title_content.split('\n')[0].strip()
+
+                        if title_content:
+                            logger.info(f"从文档中找到报告题目: '{title_content}' (关键词: '{keyword}')")
+                            return title_content
+
+        logger.info("在文档中未找到报告题目关键词")
+        return ''
+
+    def _find_report_title_in_paragraph(self, paragraph_text: str, report_title: str) -> bool:
+        """
+        检查段落文本是否包含报告题目
+
+        Args:
+            paragraph_text: 段落文本
+            report_title: 报告题目
+
+        Returns:
+            是否包含报告题目
+        """
+        if not report_title or not paragraph_text:
+            return False
+
+        def normalize_text(text: str) -> str:
+            """标准化文本用于匹配（去除空格、标点）"""
+            text = re.sub(r'\s+', '', text)
+            text = re.sub(r'[：:、，,。.（）()【】\[\]《》]', '', text)
+            return text
+
+        normalized_title = normalize_text(report_title)
+        normalized_text = normalize_text(paragraph_text)
+
+        # 完全匹配
+        if report_title in paragraph_text:
+            return True
+
+        # 标准化后匹配
+        if normalized_title in normalized_text or normalized_text in normalized_title:
+            return True
+
+        # 部分匹配（如果报告名称较长，尝试匹配一部分）
+        if len(normalized_title) > 5:
+            # 尝试匹配报告名称的前半部分或后半部分
+            half_len = len(normalized_title) // 2
+            title_part1 = normalized_title[:half_len]
+            title_part2 = normalized_title[half_len:]
+
+            if title_part1 in normalized_text or title_part2 in normalized_text:
+                return True
+
+        return False
+
     def _find_report_title_in_document(self, doc: Document, report_title: str) -> Optional[int]:
         """
         在文档中查找报告名称，返回找到的段落索引
@@ -198,59 +442,8 @@ class MetadataExtractor:
                 if title_part1 in normalized_text or title_part2 in normalized_text:
                     return idx
         
-        return None
+        return ''
     
-    def extract_from_document(self, file_path: str) -> Dict:
-        """Extract metadata from document content (supports both .docx and .doc)"""
-        import os
-        file_path_lower = file_path.lower()
-        metadata = {}
-        
-        if file_path_lower.endswith('.docx'):
-            # 处理 .docx 文件
-            doc = self.file_processor.read_docx(file_path)
-            
-            # Extract from first table (usually contains metadata)
-            if doc.tables:
-                first_table = doc.tables[0]
-                for row in first_table.rows:
-                    if len(row.cells) >= 2:
-                        key = row.cells[0].text.strip()
-                        value = row.cells[1].text.strip()
-
-                        # Map common keys
-                        if '学号' in key or 'student' in key.lower():
-                            metadata['student_id'] = value
-                        elif '姓名' in key or 'name' in key.lower():
-                            metadata['student_name'] = value
-                        elif '课程' in key or 'course' in key.lower():
-                            metadata['course_name'] = value
-                        elif '标题' in key or 'title' in key.lower():
-                            metadata['title'] = value
-
-            # Extract from paragraphs (look for title, author, etc.)
-            if doc.paragraphs:
-                # First paragraph might be title
-                if doc.paragraphs[0].text.strip():
-                    metadata['document_title'] = doc.paragraphs[0].text.strip()
-        
-        elif file_path_lower.endswith('.doc'):
-            # 处理 .doc 文件 - 只能从文本中提取基本信息
-            try:
-                text = self.file_processor.extract_text_from_doc(file_path, start_from_page=1)
-                # 提取前几行作为可能的标题
-                lines = text.split('\n')[:10]
-                for line in lines:
-                    line = line.strip()
-                    if line and len(line) > 5:
-                        # 尝试识别标题
-                        if not metadata.get('document_title'):
-                            metadata['document_title'] = line
-                        break
-            except Exception as e:
-                logger.warning(f"从 .doc 文件提取元数据失败: {str(e)}")
-        
-        return metadata
     
     async def extract_sections(self, file_path: str, expected_sections: Optional[List[str]] = None, start_from_page: int = 1, filename: Optional[str] = None, process_images: bool = True) -> Dict[str, str]:
         """
@@ -348,31 +541,14 @@ class MetadataExtractor:
         result_sections = {}
         
         for section_name, section_info in sections_data.items():
-            # 处理不同的数据格式：.doc文件返回字符串，.docx文件返回字典
-            if isinstance(section_info, str):
-                # .doc文件格式：section_info是字符串内容
-                section_info = {
-                    "content": section_info,
-                    "start_index": 0,
-                    "end_index": 0,
-                    "paragraph_indices": [],
-                    "section_name": section_name
-                }
-            elif not isinstance(section_info, dict):
-                # 如果既不是字符串也不是字典，跳过
+            # 只处理字典格式的数据（.docx格式）
+            if not isinstance(section_info, dict):
+                # 如果不是字典，跳过
                 logger.warning(f"章节 '{section_name}' 的数据格式不正确: {type(section_info)}")
                 continue
             
-            # 如果有期望章节，进行匹配
+            # 保持原始章节名称，不进行匹配替换
             matched_section_name = section_name
-            if expected_sections:
-                matched = match_section_name(section_name)
-                if matched:
-                    matched_section_name = matched
-                else:
-                    # 如果不匹配期望章节，可以选择跳过或保留
-                    # 这里选择保留，但标记为未匹配
-                    pass
             
             # 获取章节内容
             content = section_info.get("content", "")
@@ -459,13 +635,9 @@ class MetadataExtractor:
             'page_count': 0,
         }
         
-        # Extract from filename (使用大模型)
-        filename_metadata = await self.extract_from_filename(filename)
+        # Extract from filename only
+        filename_metadata = self.extract_from_filename(filename)
         metadata.update(filename_metadata)
-        
-        # Extract from document
-        doc_metadata = self.extract_from_document(file_path)
-        metadata.update(doc_metadata)
         
         # Extract sections (with expected sections for better matching)
         sections = await self.extract_sections(file_path, expected_sections=expected_sections, start_from_page=start_from_page, filename=filename, process_images=process_images)
@@ -639,8 +811,48 @@ class MetadataExtractor:
                 content = '\n'.join(content_parts)
             
             return content
-            
         except Exception as e:
             logger.error(f"处理图片失败: {str(e)}", exc_info=True)
             return content
+
+
+
+
+
+
+    def _merge_and_validate_metadata(self, filename_metadata: Dict, document_metadata: Dict) -> Dict:
+        """
+        合并文件名提取的元数据和文档内容提取的元数据，以文档内容为准
+
+        Args:
+            filename_metadata: 从文件名提取的元数据
+            document_metadata: 从文档内容提取的元数据
+
+        Returns:
+            合并后的元数据字典，以文档内容为准
+        """
+        merged = {}
+
+        # 定义需要检查的字段
+        fields = ['course_name', 'student_id', 'student_name', 'assignment_title']
+
+        for field in fields:
+            filename_value = filename_metadata.get(field)
+            document_value = document_metadata.get(field)
+
+            # 优先使用文档内容中的数据
+            if document_value is not None and document_value != "":
+                merged[field] = document_value
+                logger.info(f"字段 '{field}' 使用文档数据: '{document_value}'")
+                # 如果文件名数据存在但与文档数据不匹配，记录警告
+                if filename_value and filename_value != document_value:
+                    logger.warning(f"字段 '{field}' 文件名数据与文档数据不匹配: 文件名='{filename_value}', 文档='{document_value}'")
+            # 如果文档数据不存在，使用文件名数据
+            elif filename_value is not None and filename_value != "":
+                merged[field] = filename_value
+                logger.info(f"字段 '{field}' 使用文件名数据补充: '{filename_value}'")
+            else:
+                merged[field] = ''
+
+        return merged
 

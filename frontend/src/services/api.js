@@ -2,62 +2,32 @@ import axios from 'axios'
 
 const api = axios.create({
   baseURL: '/api',
-  timeout: 30000,
+  timeout: 60000,
 })
 
-// 请求拦截器：自动添加认证token
-api.interceptors.request.use(
-  (config) => {
-    const token = sessionStorage.getItem('token')
-    if (token) {
-      config.headers.Authorization = `Bearer ${token}`
-    }
-    return config
-  },
-  (error) => {
-    return Promise.reject(error)
-  }
-)
+export function getErrorMessage(error, fallback = '未知错误') {
+  if (!error || !error.response) return error?.message || fallback
+  const data = error.response.data
+  if (!data) return fallback
+  const msg = data.error?.message ?? data.detail
+  if (msg == null) return fallback
+  if (typeof msg === 'string') return msg
+  if (msg.message) return msg.message
+  return fallback
+}
 
-// 响应拦截器：处理401错误和token刷新
 api.interceptors.response.use(
-  (response) => response,
-  async (error) => {
-    const originalRequest = error.config
-
-    // 如果是401错误且不是刷新token的请求，尝试刷新token
-    if (error.response?.status === 401 && !originalRequest._retry) {
-      originalRequest._retry = true
-
-      const refreshToken = sessionStorage.getItem('refresh_token')
-      if (refreshToken) {
-        try {
-          const response = await axios.post('/api/auth/refresh-token', {
-            refresh_token: refreshToken
-          })
-          const { access_token } = response.data
-          
-          sessionStorage.setItem('token', access_token)
-          originalRequest.headers.Authorization = `Bearer ${access_token}`
-          
-          return api(originalRequest)
-        } catch (refreshError) {
-          // 刷新失败，清除token并跳转登录
-          sessionStorage.removeItem('token')
-          sessionStorage.removeItem('refresh_token')
-          window.location.href = '/login'
-          return Promise.reject(refreshError)
-        }
-      } else {
-        // 没有refresh token，跳转登录
-        sessionStorage.removeItem('token')
-        window.location.href = '/login'
-      }
+  (res) => res,
+  (error) => {
+    const status = error.response?.status
+    const msg = getErrorMessage(error, '请求失败，请稍后重试')
+    if (status === 401 || status === 403) {
+      console.warn(`[API] ${status}: ${msg}`)
+    } else if (status >= 500) {
+      console.error(`[API] ${status}: ${msg}`)
     }
-
     return Promise.reject(error)
   }
 )
 
 export default api
-

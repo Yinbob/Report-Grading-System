@@ -9,11 +9,19 @@ from app.schemas.llm_config import (
     LLMConfigCreate, LLMConfigUpdate, LLMConfigResponse,
     LLMConfigTestRequest, LLMConfigTestResponse, LLMConfigListResponse
 )
-from typing import List
+from typing import List, Optional
 from app.core.llm_integration.client import LLMClient
+from app.config import settings
+from app.utils.api_key_crypto import encrypt_api_key, decrypt_api_key
 from datetime import datetime
 
 router = APIRouter(prefix="/api/llm-config", tags=["llm-config"])
+
+
+def _mask_api_key(api_key: Optional[str]) -> Optional[str]:
+    if not api_key or len(api_key) <= 4:
+        return None
+    return "••••" + api_key[-4:]
 
 
 @router.get("", response_model=LLMConfigListResponse)
@@ -29,12 +37,8 @@ async def get_llm_configs(
             response_data = LLMConfigResponse.model_validate(config)
         except AttributeError:
             response_data = LLMConfigResponse.from_orm(config)
-        
-        if config.api_key and len(config.api_key) > 4:
-            response_data.api_key = "••••" + config.api_key[-4:]
-        else:
-            response_data.api_key = None
-        
+        raw_key = decrypt_api_key(config.api_key, settings.SECRET_KEY) if config.api_key else None
+        response_data.api_key = _mask_api_key(raw_key) if raw_key else None
         response_configs.append(response_data)
     
     return LLMConfigListResponse(configs=response_configs)
@@ -56,17 +60,12 @@ async def get_llm_config(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="LLM configuration not found"
         )
-    
+    raw_key = decrypt_api_key(config.api_key, settings.SECRET_KEY) if config.api_key else None
     try:
         response_data = LLMConfigResponse.model_validate(config)
     except AttributeError:
         response_data = LLMConfigResponse.from_orm(config)
-    
-    if config.api_key and len(config.api_key) > 4:
-        response_data.api_key = "••••" + config.api_key[-4:]
-    else:
-        response_data.api_key = None
-    
+    response_data.api_key = _mask_api_key(raw_key) if raw_key else None
     return response_data
 
 
@@ -85,17 +84,12 @@ async def get_active_llm_config(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No active LLM configuration found. Please create and activate one first."
         )
-    
+    raw_key = decrypt_api_key(config.api_key, settings.SECRET_KEY) if config.api_key else None
     try:
         response_data = LLMConfigResponse.model_validate(config)
     except AttributeError:
         response_data = LLMConfigResponse.from_orm(config)
-    
-    if config.api_key and len(config.api_key) > 4:
-        response_data.api_key = "••••" + config.api_key[-4:]
-    else:
-        response_data.api_key = None
-    
+    response_data.api_key = _mask_api_key(raw_key) if raw_key else None
     return response_data
 
 
@@ -127,7 +121,7 @@ async def create_llm_config(
     config = UserLLMConfig(
         user_id=1,
         config_name=config_data.config_name,
-        api_key=config_data.api_key,
+        api_key=encrypt_api_key(config_data.api_key, settings.SECRET_KEY),
         api_base=config_data.api_base,
         model=config_data.model,
         timeout=config_data.timeout,
@@ -139,18 +133,12 @@ async def create_llm_config(
     db.add(config)
     db.commit()
     db.refresh(config)
-    
-    # Mask API key in response
+    raw_key = decrypt_api_key(config.api_key, settings.SECRET_KEY) if config.api_key else None
     try:
         response_data = LLMConfigResponse.model_validate(config)
     except AttributeError:
         response_data = LLMConfigResponse.from_orm(config)
-    
-    if config.api_key and len(config.api_key) > 4:
-        response_data.api_key = "••••" + config.api_key[-4:]
-    else:
-        response_data.api_key = None
-    
+    response_data.api_key = _mask_api_key(raw_key) if raw_key else None
     return response_data
 
 
@@ -197,7 +185,7 @@ async def update_llm_config(
     if config_update.config_name is not None:
         config.config_name = config_update.config_name
     if config_update.api_key is not None:
-        config.api_key = config_update.api_key
+        config.api_key = encrypt_api_key(config_update.api_key, settings.SECRET_KEY)
     if config_update.api_base is not None:
         config.api_base = config_update.api_base
     if config_update.model is not None:
@@ -213,18 +201,12 @@ async def update_llm_config(
     
     db.commit()
     db.refresh(config)
-    
-    # Mask API key in response
+    raw_key = decrypt_api_key(config.api_key, settings.SECRET_KEY) if config.api_key else None
     try:
         response_data = LLMConfigResponse.model_validate(config)
     except AttributeError:
         response_data = LLMConfigResponse.from_orm(config)
-    
-    if config.api_key and len(config.api_key) > 4:
-        response_data.api_key = "••••" + config.api_key[-4:]
-    else:
-        response_data.api_key = None
-    
+    response_data.api_key = _mask_api_key(raw_key) if raw_key else None
     return response_data
 
 
@@ -255,7 +237,7 @@ async def test_llm_config(
             }
         ]
         
-        response = await test_client._call_api(test_messages, temperature=0.1)
+        response = await test_client.call_api(test_messages, temperature=0.1)
         
         if response:
             return LLMConfigTestResponse(
@@ -337,16 +319,11 @@ async def activate_llm_config(
     config.is_active = True
     db.commit()
     db.refresh(config)
-    
+    raw_key = decrypt_api_key(config.api_key, settings.SECRET_KEY) if config.api_key else None
     try:
         response_data = LLMConfigResponse.model_validate(config)
     except AttributeError:
         response_data = LLMConfigResponse.from_orm(config)
-    
-    if config.api_key and len(config.api_key) > 4:
-        response_data.api_key = "••••" + config.api_key[-4:]
-    else:
-        response_data.api_key = None
-    
+    response_data.api_key = _mask_api_key(raw_key) if raw_key else None
     return response_data
 

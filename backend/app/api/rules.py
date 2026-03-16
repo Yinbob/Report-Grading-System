@@ -7,7 +7,10 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.grading import GradingRule
+from app.models.llm_config import UserLLMConfig
 from app.schemas.grading import GradingRuleCreate, GradingRuleResponse, GradingRuleUpdate
+from app.config import settings
+from app.utils.api_key_crypto import decrypt_api_key
 from app.utils.logger import get_logger
 
 router = APIRouter(prefix="/api/grading-rules", tags=["grading-rules"])
@@ -163,10 +166,9 @@ async def extract_rules_from_file(
     import json
     from app.core.file_processor.processor import FileProcessor
     from app.core.llm_integration.client import LLMClient
-    from app.models.llm_config import UserLLMConfig
     
-    # 验证文件格式（支持.docx, .doc, .txt, .pdf等）
-    allowed_extensions = ['.docx', '.doc', '.txt', '.md', '.pdf']
+    # 验证文件格式（支持.docx, .txt, .pdf等）
+    allowed_extensions = ['.docx', '.txt', '.md', '.pdf']
     file_ext = Path(file.filename).suffix.lower()
     if file_ext not in allowed_extensions:
         raise HTTPException(
@@ -215,7 +217,7 @@ async def extract_rules_from_file(
         
         # 提取文件内容
         file_processor = FileProcessor()
-        if file_ext in ['.docx', '.doc']:
+        if file_ext == '.docx':
             try:
                 if temp_file is None:
                     raise HTTPException(
@@ -227,7 +229,7 @@ async def extract_rules_from_file(
             except Exception as e:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"无法读取Word文档：{str(e)}。请确保文件是有效的.docx或.doc格式。"
+                    detail=f"无法读取Word文档：{str(e)}。请确保文件是有效的.docx格式。"
                 )
         elif file_ext in ['.txt', '.md']:
             try:
@@ -266,22 +268,51 @@ async def extract_rules_from_file(
         ).first()
         
         if llm_config:
+            api_key = decrypt_api_key(llm_config.api_key, settings.SECRET_KEY) or llm_config.api_key
             llm_client = LLMClient(
-                api_key=llm_config.api_key,
+                api_key=api_key,
                 api_base=llm_config.api_base,
                 model=llm_config.model,
                 timeout=llm_config.timeout,
-                max_retries=llm_config.max_retries
+                max_retries=llm_config.max_retries,
+                request_interval_seconds=getattr(llm_config, "request_interval_seconds", None)
             )
         else:
-            # 使用规则提取专用配置，如果未配置则使用默认配置
-            from app.config import settings
+            # 使用规则提取专用配置，如果未配置或无效则使用默认配置
+
+            def is_valid_api_key(key):
+                """检查API Key是否有效（不是占位符）"""
+                if not key or not isinstance(key, str):
+                    return False
+                return not (
+                    key.strip() == "" or
+                    key == "sk-your-api-key-here" or
+                    key == "sk-rule-extract-key-here" or  # 规则提取专用占位符
+                    key.startswith("sk-placeholder") or
+                    len(key.strip()) < 10
+                )
+
+            # 优先使用专用配置（如果有效）
+            if settings.LLM_RULE_EXTRACT_API_KEY and is_valid_api_key(settings.LLM_RULE_EXTRACT_API_KEY):
+                api_key = settings.LLM_RULE_EXTRACT_API_KEY
+                api_base = settings.LLM_RULE_EXTRACT_API_BASE or settings.LLM_API_BASE
+                model = settings.LLM_RULE_EXTRACT_MODEL or settings.LLM_MODEL
+                timeout = settings.LLM_RULE_EXTRACT_TIMEOUT or settings.LLM_TIMEOUT
+                max_retries = settings.LLM_RULE_EXTRACT_MAX_RETRIES or settings.LLM_MAX_RETRIES
+            else:
+                # 使用默认配置
+                api_key = settings.LLM_API_KEY
+                api_base = settings.LLM_API_BASE
+                model = settings.LLM_MODEL
+                timeout = settings.LLM_TIMEOUT
+                max_retries = settings.LLM_MAX_RETRIES
+
             llm_client = LLMClient(
-                api_key=settings.LLM_RULE_EXTRACT_API_KEY or settings.LLM_API_KEY,
-                api_base=settings.LLM_RULE_EXTRACT_API_BASE or settings.LLM_API_BASE,
-                model=settings.LLM_RULE_EXTRACT_MODEL or settings.LLM_MODEL,
-                timeout=settings.LLM_RULE_EXTRACT_TIMEOUT or settings.LLM_TIMEOUT,
-                max_retries=settings.LLM_RULE_EXTRACT_MAX_RETRIES or settings.LLM_MAX_RETRIES
+                api_key=api_key,
+                api_base=api_base,
+                model=model,
+                timeout=timeout,
+                max_retries=max_retries
             )
         
         # 构建提示词，让LLM提取评分规则
@@ -453,7 +484,6 @@ async def test_rule(
     import os
     import json
     from app.core.llm_integration.client import LLMClient
-    from app.models.llm_config import UserLLMConfig
     
     logger.info(f"开始测试规则 - ID: {rule_id}, 文件名: {file.filename}")
     
@@ -531,16 +561,17 @@ async def test_rule(
         ).first()
         
         if llm_config:
+            api_key = decrypt_api_key(llm_config.api_key, settings.SECRET_KEY) or llm_config.api_key
             llm_client = LLMClient(
-                api_key=llm_config.api_key,
+                api_key=api_key,
                 api_base=llm_config.api_base,
                 model=llm_config.model,
                 timeout=llm_config.timeout,
-                max_retries=llm_config.max_retries
+                max_retries=llm_config.max_retries,
+                request_interval_seconds=getattr(llm_config, "request_interval_seconds", None)
             )
         else:
             # 使用默认配置（规则测试使用默认配置，因为需要与批改功能一致）
-            from app.config import settings
             llm_client = LLMClient(
                 api_key=settings.LLM_API_KEY,
                 api_base=settings.LLM_API_BASE,
@@ -598,7 +629,7 @@ async def test_rule(
             "role": "system",
             "content": "你是一位严格的大学计算机专业教授，正在批改学术综述报告。请严格按照要求返回JSON格式的结果，不要添加任何其他说明文字。"
         }
-        result = await llm_client._call_api([system_msg, {"role": "user", "content": prompt}], temperature=0.3)
+        result = await llm_client.call_api([system_msg, {"role": "user", "content": prompt}], temperature=0.3)
         
         if not result:
             return {

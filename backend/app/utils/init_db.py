@@ -12,8 +12,7 @@ if str(backend_dir) not in sys.path:
 from sqlalchemy.orm import Session
 from app.database import SessionLocal, engine, Base
 from app.models.user import User, UserRole
-# 已删除 Class, ClassStudent, ClassTeacher 导入
-from app.core.auth.security import get_password_hash
+from app.utils.password import get_password_hash
 from app.utils.logger import get_logger
 
 logger = get_logger("init_db")
@@ -53,12 +52,9 @@ def init_db():
         
         db.commit()
         
-        # 已删除班级初始化代码
-        
         logger.info("数据库初始化成功！")
-        logger.info("示例用户:")
+        logger.info("示例用户（仅用于 uploaded_by 等外键，本系统无需登录）:")
         logger.info("  教师: username=teacher, password=teacher123")
-        logger.info("  学生: username=student, password=student123")
         
     except Exception as e:
         logger.error(f"数据库初始化失败: {e}", exc_info=True)
