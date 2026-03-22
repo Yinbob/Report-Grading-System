@@ -1,15 +1,28 @@
 """
 Run script for development
 """
-import uvicorn
+import os
 import sys
+from pathlib import Path
 
-# 确保输出不被缓冲去   
 if __name__ == "__main__":
-    # 设置标准输出和错误输出不缓冲
+    backend_dir = Path(__file__).resolve().parent
+    env_file = backend_dir / ".env"
+    if env_file.exists():
+        try:
+            from dotenv import load_dotenv
+            load_dotenv(env_file)
+        except ImportError:
+            pass
+    cache = os.getenv("HF_HUB_CACHE", "D:/huggingface/hub")
+    os.environ.setdefault("HF_HUB_CACHE", cache)
+    os.environ.setdefault("TRANSFORMERS_OFFLINE", os.getenv("TRANSFORMERS_OFFLINE", "1"))
+    os.environ.setdefault("HF_HUB_OFFLINE", os.getenv("HF_HUB_OFFLINE", "1"))
+
     sys.stdout.reconfigure(line_buffering=True)
     sys.stderr.reconfigure(line_buffering=True)
-    
+
+    import uvicorn
     uvicorn.run(
         "app.main:app",
         host="0.0.0.0",

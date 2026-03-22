@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react'
-import { Upload, Button, Card, Tabs, message, Progress, Table, Typography, Divider, Space, Tag, Collapse, Alert, Select, Popconfirm } from 'antd'
+import React, { useState, useEffect, useRef } from 'react'
+import { Upload, Button, Card, Tabs, message, Progress, Table, Typography, Divider, Space, Tag, Collapse, Alert, Select, Popconfirm, Switch, Tooltip } from 'antd'
 import { UploadOutlined, FileTextOutlined, SearchOutlined, StarOutlined, DownloadOutlined, DatabaseOutlined, DeleteOutlined } from '@ant-design/icons'
 import api, { getErrorMessage } from '../services/api'
 import './QuickCheck.css'
@@ -30,6 +30,14 @@ const QuickCheck = () => {
   const [historyLoading, setHistoryLoading] = useState(false)
   const [historyUploadMode, setHistoryUploadMode] = useState('single') // single | batch
   const [duplicateThreshold, setDuplicateThreshold] = useState(0.98)
+  const [useVector, setUseVector] = useState(true)
+  const [useReranker, setUseReranker] = useState(true)
+  const [useLLMJudge, setUseLLMJudge] = useState(true)
+
+  // 目录上传时 antd Upload 的 onChange 会对每个文件触发一次：
+  // 用防抖 + ref 锁确保一次选择文件夹只发起一次 /history-docs/batch 请求
+  const historyBatchUploadTimerRef = useRef(null)
+  const historyBatchUploadInFlightRef = useRef(false)
 
   // 状态持久化key
   const BATCH_STATE_KEY = 'quick_check_batch_state'
@@ -172,7 +180,7 @@ const QuickCheck = () => {
     }
   }, [activeTab])
 
-  const handleCheckSimilarity = async (file, silent = false) => {
+  const handleCheckSimilarity = async (file, silent = false, options = {}) => {
     // 检查文件类型
     const isWordFile = file.name.toLowerCase().endsWith('.doc') || file.name.toLowerCase().endsWith('.docx')
     if (!isWordFile) {
@@ -222,9 +230,17 @@ const QuickCheck = () => {
           }
         }
 
-        eventSource.onerror = (error) => {
-          console.error('EventSource连接错误:', error)
-          setStreamProgress(prev => prev ? { ...prev, status: 'exception' } : null)
+        eventSource.onerror = () => {
+          // 后端 SSE 在任务完成后会主动结束连接，浏览器可能触发 error 事件。
+          // 为避免控制台刷屏和误导，这里不再打印错误或修改状态，只关闭连接。
+          if (eventSource.readyState === EventSource.CLOSED) {
+            return
+          }
+          try {
+            eventSource.close()
+          } catch (_) {
+            // ignore
+          }
         }
       }
 
@@ -233,10 +249,16 @@ const QuickCheck = () => {
       if (maxDocs !== '' && maxDocs != null) {
         formData.append('max_docs', String(maxDocs))
       }
+      if (options.excludeDocId != null) {
+        formData.append('exclude_doc_id', String(options.excludeDocId))
+      }
+      formData.append('use_vector', String(!!useVector))
+      formData.append('use_reranker', String(!!useReranker))
+      formData.append('use_llm_judge', String(!!useLLMJudge))
 
       const config = {
         headers: {},
-        timeout: 300000, // 查重操作可能需要较长时间，设置为5分钟
+        timeout: 900000, // 查重含语义+重排+LLM 可能较久，15 分钟
         onUploadProgress: (progressEvent) => {
           if (!silent && progressEvent.total) {
             const percentCompleted = Math.round((progressEvent.loaded * 100) / progressEvent.total)
@@ -254,6 +276,10 @@ const QuickCheck = () => {
 
       if (!silent) {
         setCheckResult(response.data)
+        const meta = response.data?.pipeline_meta
+        if (meta?.fallback && (useVector || useReranker || useLLMJudge)) {
+          message.warning(`已回退到文本相似度（原因：${meta.fallback_reason || 'unknown'}）`)
+        }
         setStreamProgress({ progress: 100, message: '查重完成！', status: 'success' })
         message.success('查重完成！')
         // 保存结果到本地存储
@@ -403,6 +429,10 @@ const QuickCheck = () => {
   }
 
   const handleBatchUploadToHistory = async (files) => {
+    if (historyBatchUploadInFlightRef.current) {
+      return
+    }
+    historyBatchUploadInFlightRef.current = true
     const wordFiles = files.filter(f => {
       const isWord = f.name.toLowerCase().endsWith('.doc') || f.name.toLowerCase().endsWith('.docx')
       const isLt100M = f.size / 1024 / 1024 < 100
@@ -434,6 +464,7 @@ const QuickCheck = () => {
       message.error(getErrorMessage(error, '批量上传失败'))
     } finally {
       setHistoryUploading(false)
+      historyBatchUploadInFlightRef.current = false
     }
   }
 
@@ -485,6 +516,9 @@ const QuickCheck = () => {
         wordFiles.forEach(file => {
           formData.append('files', file)
         })
+        // 批量互查不走“向量召回”，这里只控制重排/LLM 两层
+        formData.append('use_reranker', String(!!useReranker))
+        formData.append('use_llm_judge', String(!!useLLMJudge))
         
         console.log(`开始批量查重，文件数量: ${wordFiles.length}`)
         
@@ -746,16 +780,24 @@ const QuickCheck = () => {
       title: '相似度',
       dataIndex: 'similarity',
       key: 'similarity',
-      width: 200,
-      render: (text) => (
-        <Space>
-          <Progress 
-            percent={text} 
-            size="small" 
-            status={text > 80 ? 'exception' : text > 30 ? 'active' : 'normal'} 
-            style={{ width: 100 }}
-          />
-          <Text strong>{text}%</Text>
+      width: 220,
+      render: (text, record) => (
+        <Space direction="vertical" size={0}>
+          <Space>
+            <Progress
+              percent={Number(text)}
+              size="small"
+              showInfo={false}
+              status={text > 80 ? 'exception' : text > 30 ? 'active' : 'normal'}
+              style={{ width: 100 }}
+            />
+            <Text strong>{text}%</Text>
+          </Space>
+          {record.lexical_similarity != null && record.reranker_max_similarity != null && (
+            <Text type="secondary" style={{ fontSize: 11 }}>
+              字面 {record.lexical_similarity}% · 重排 {record.reranker_max_similarity}%
+            </Text>
+          )}
         </Space>
       ),
     },
@@ -831,6 +873,25 @@ const QuickCheck = () => {
                           { value: 1000, label: '最近1000条' },
                         ]}
                       />
+                      <span style={{ marginLeft: 12 }}>启用层：</span>
+                      <Tooltip title="语义查重层 = 向量召回（Faiss/Embedding） + 重排精排（CrossEncoder）。关闭后将直接走文本相似度回退，速度快但效果弱。">
+                        <span>
+                          语义查重层 <Switch size="small" checked={useVector && useReranker} onChange={(v) => {
+                            // 对用户表现为一层，内部同时控制向量 + 重排
+                            setUseVector(v)
+                            setUseReranker(v)
+                            if (!v) {
+                              // 语义查重关闭时，LLM 也不再可用
+                              setUseLLMJudge(false)
+                            }
+                          }} />
+                        </span>
+                      </Tooltip>
+                      <Tooltip title="LLM语义终审。依赖语义查重层；使用“前端大模型配置”里启用的模型配置。">
+                        <span style={{ marginLeft: 8 }}>
+                          LLM语义终审 <Switch size="small" checked={useLLMJudge} disabled={!useVector || !useReranker} onChange={setUseLLMJudge} />
+                        </span>
+                      </Tooltip>
                     </>
                   )}
                 </Space>
@@ -944,6 +1005,15 @@ const QuickCheck = () => {
               {/* 单个文件查重结果 */}
               {checkResult && uploadMode === 'single' && (
                 <div style={{ marginTop: 20 }}>
+                  {checkResult.pipeline_meta?.fallback && (
+                    <Alert
+                      message="本次查重已回退到文本相似度"
+                      description={`原因：${checkResult.pipeline_meta?.fallback_reason || 'unknown'}。若你希望启用第3/4/5层，请检查指纹候选是否为空、向量索引是否可用，或打开对应开关。`}
+                      type="warning"
+                      showIcon
+                      style={{ marginBottom: 12 }}
+                    />
+                  )}
                   <Card
                     title={
                       <Space>
@@ -1225,12 +1295,25 @@ const QuickCheck = () => {
                     return false
                   }}
                   onChange={(info) => {
-                    if (historyUploadMode === 'batch' && info.fileList.length > 0 && !historyUploading) {
-                      const files = info.fileList.map(i => i.originFileObj).filter(Boolean)
-                      if (files.length > 0) {
-                        handleBatchUploadToHistory(files)
-                      }
+                    if (historyUploadMode !== 'batch') return
+                    const files = info.fileList.map(i => i.originFileObj).filter(Boolean)
+                    if (files.length === 0) return
+
+                    // 防抖：等待文件列表稳定后再触发一次批量上传
+                    if (historyBatchUploadTimerRef.current) {
+                      clearTimeout(historyBatchUploadTimerRef.current)
                     }
+                    historyBatchUploadTimerRef.current = setTimeout(() => {
+                      const uniq = []
+                      const seen = new Set()
+                      for (const f of files) {
+                        const key = `${f.name}@@${f.size}`
+                        if (seen.has(key)) continue
+                        seen.add(key)
+                        uniq.push(f)
+                      }
+                      handleBatchUploadToHistory(uniq)
+                    }, 300)
                   }}
                   disabled={historyUploading}
                 >

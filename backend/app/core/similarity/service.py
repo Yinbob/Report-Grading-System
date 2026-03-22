@@ -1,9 +1,11 @@
 """
 Similarity checking service for comparing student submissions
 """
+import difflib
 import re
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Tuple
 from sqlalchemy.orm import Session
+from app.config import settings
 from app.models.submission import Submission, SubmissionVersion
 from app.core.file_processor.processor import FileProcessor
 from app.utils.logger import get_logger
@@ -21,6 +23,38 @@ class SimilarityService:
         self.file_processor = FileProcessor()
         self.progress_callback = None  # 进度回调函数
     
+    def texts_near_duplicate(self, text1: str, text2: str) -> bool:
+        """
+        判定两篇正文是否为「同稿」或仅排版/空格/解析边界不同。
+        calculate_similarity 对长文会偏保守；此处在去空白后做序列比例，供流水线同稿短路。
+        """
+        thr = float(
+            getattr(settings, "PLAGIARISM_SELF_CHECK_SEQUENCE_RATIO", 0.985) or 0.985
+        )
+        a = re.sub(r"\s+", " ", (text1 or "").strip())
+        b = re.sub(r"\s+", " ", (text2 or "").strip())
+        if not a or not b:
+            return False
+        if a == b:
+            return True
+        na = re.sub(r"\s+", "", a)
+        nb = re.sub(r"\s+", "", b)
+        if na == nb:
+            return True
+        mx = max(len(na), len(nb), 1)
+        if min(len(na), len(nb)) / mx < 0.92:
+            return False
+        n = 8000
+        if len(na) <= n * 2:
+            return difflib.SequenceMatcher(None, na, nb).ratio() >= thr
+        r_head = difflib.SequenceMatcher(None, na[:n], nb[:n]).ratio()
+        r_tail = difflib.SequenceMatcher(None, na[-n:], nb[-n:]).ratio()
+        if r_head >= thr and r_tail >= thr:
+            return True
+        cap = 20000
+        sa, sb = na[:cap], nb[:cap]
+        return difflib.SequenceMatcher(None, sa, sb).ratio() >= thr
+
     def calculate_similarity(self, text1: str, text2: str) -> float:
         """
         Calculate similarity between two texts (0.0 to 1.0)
@@ -103,12 +137,23 @@ class SimilarityService:
         if final_similarity >= 0.9999:
             final_similarity = 0.9999
         
-        # Adjust similarity curve
+        # Adjust similarity curve（长文同稿时 pow 会过度压低；高重合时减弱曲线）
+        if length_ratio >= 0.97 and jaccard_similarity >= 0.9 and sequence_similarity >= 0.85:
+            raw_blend = char_overlap * 0.3 + jaccard_similarity * 0.4 + sequence_similarity * 0.3
+            return min(0.9999, float(raw_blend * length_ratio))
         final_similarity = final_similarity ** 1.3
-        
+
         return final_similarity
     
-    def find_similar_segments(self, text1: str, text2: str, window_size: int = 150, threshold: float = 0.3) -> List[Dict]:
+    def find_similar_segments(
+        self,
+        text1: str,
+        text2: str,
+        window_size: int = 150,
+        threshold: float = 0.2,
+        min_length: int = 20,
+        overall_min_sim: Optional[float] = None,
+    ) -> List[Dict]:
         """Find similar segments between two texts"""
         if not text1.strip() or not text2.strip():
             return []
@@ -118,55 +163,104 @@ class SimilarityService:
         text2 = re.sub(r'\s+', ' ', text2.strip())
         
         # Calculate overall similarity
+        # 如果调用方显式传了参数，就以调用方为准；
+        # 只有当调用方使用默认值时，才采用 settings 的调参值。
+        default_window_size = 150
+        default_threshold = 0.2
+        default_min_length = 20
+
+        # 如果调用方显式传入了 threshold（不等于默认值），
+        # 则视为“明确的放松意图”，不再用 adj_floor 强行抬高阈值。
+        threshold_is_explicit = threshold != default_threshold
+
+        if window_size == default_window_size:
+            window_size = getattr(settings, "PLAGIARISM_SIMILAR_SEGMENTS_WINDOW_SIZE", window_size)
+        if threshold == default_threshold:
+            threshold = getattr(settings, "PLAGIARISM_SIMILAR_SEGMENTS_THRESHOLD_DEFAULT", threshold)
+        if min_length == default_min_length:
+            min_length = getattr(settings, "PLAGIARISM_SIMILAR_SEGMENTS_MIN_LENGTH", min_length)
+
         overall_similarity = self.calculate_similarity(text1, text2)
         
         similar_segments = []
         
-        # Only find segments if overall similarity is high enough
-        if overall_similarity < 0.15:
-            sample_text1 = text1[:150] + "..." if len(text1) > 150 else text1
-            sample_text2 = text2[:150] + "..." if len(text2) > 150 else text2
-            
-            return [{
-                "text1_segment": sample_text1,
-                "text2_segment": sample_text2,
-                "similarity": round(overall_similarity * 100, 2),
-                "position1": 0,
-                "position2": 0
-            }]
+        min_overall_sim = (
+            overall_min_sim
+            if overall_min_sim is not None
+            else getattr(settings, "PLAGIARISM_SIMILAR_SEGMENTS_OVERALL_MIN_SIM", 0.15)
+        )
+        if overall_similarity < min_overall_sim:
+            return []
         
+        def _sample_evenly_with_index(items: List[str], max_items: int) -> List[Tuple[str, int]]:
+            """Evenly sample segments across the whole text (keep original index)."""
+            if len(items) <= max_items:
+                return [(items[i], i) for i in range(len(items))]
+            if max_items <= 1:
+                return [(items[0], 0)]
+            # indices in [0, len(items)-1]
+            indices = [
+                int(round(i * (len(items) - 1) / (max_items - 1)))
+                for i in range(max_items)
+            ]
+            sampled: List[Tuple[str, int]] = []
+            last_idx = None
+            for idx in indices:
+                if last_idx is None or idx != last_idx:
+                    sampled.append((items[idx], idx))
+                    last_idx = idx
+            return sampled
+
         # Split into segments
-        segments1 = self._split_into_segments(text1, window_size)
-        segments2 = self._split_into_segments(text2, window_size)
+        segs1_full = self._split_into_segments(text1, window_size)
+        segs2_full = self._split_into_segments(text2, window_size)
+
+        # Evenly sample segments for performance; avoid only checking the beginning/end
+        # (拼接两份来源时，中间段也必须覆盖到)
+        max_items = getattr(settings, "PLAGIARISM_SIMILAR_SEGMENTS_MAX_ITEMS", 20)
+        sampled1 = _sample_evenly_with_index(segs1_full, max_items=max_items)
+        sampled2 = _sample_evenly_with_index(segs2_full, max_items=max_items)
+
+        # Final pairwise compare caps (<= 10*10)
+        max_compare = getattr(settings, "PLAGIARISM_SIMILAR_SEGMENTS_MAX_COMPARE_SEGMENTS", 10)
+        compare_segments1 = sampled1[:max_compare]
+        compare_segments2 = sampled2[:max_compare]
         
-        # Limit segments for performance
-        max_segments = 15
-        segments1 = segments1[:max_segments]
-        segments2 = segments2[:max_segments]
-        
-        # Compare segments
-        compare_count = 5
-        compare_segments1 = segments1[:compare_count] + (segments1[-compare_count:] if len(segments1) > compare_count else [])
-        compare_segments2 = segments2[:compare_count] + (segments2[-compare_count:] if len(segments2) > compare_count else [])
-        
-        # Adjust threshold based on overall similarity
-        adjusted_threshold = max(threshold, min(overall_similarity * 0.5, 0.6))
-        
-        # Find similar segments
-        for i, seg1 in enumerate(compare_segments1):
-            if not seg1.strip():
+        adj_floor = getattr(settings, "PLAGIARISM_SIMILAR_SEGMENTS_ADJUST_FLOOR", 0.3)
+        adj_factor = getattr(settings, "PLAGIARISM_SIMILAR_SEGMENTS_ADJUST_FACTOR", 0.7)
+        adj_cap = getattr(settings, "PLAGIARISM_SIMILAR_SEGMENTS_ADJUST_CAP", 0.8)
+        adjusted_candidates = [
+            threshold,
+            min(overall_similarity * adj_factor, adj_cap),
+        ]
+        if not threshold_is_explicit:
+            adjusted_candidates.append(adj_floor)
+        adjusted_threshold = max(adjusted_candidates)
+        # 显式传入低于默认的 threshold（如证据链 0.08）时，不得再用 overall*adj_factor 抬高门限，
+        # 否则「放松」形同虚设，易出现 rerank 极高但对比片段为空。
+        if threshold_is_explicit and threshold < default_threshold:
+            adjusted_threshold = float(threshold)
+        max_segments = getattr(settings, "PLAGIARISM_SIMILAR_SEGMENTS_MAX_OUTPUT", 10)
+        min_pair_quality_pct = getattr(settings, "PLAGIARISM_SIMILAR_SEGMENTS_MIN_PAIR_QUALITY_PCT", 20.0)
+        min_seg_chars = getattr(settings, "PLAGIARISM_SIMILAR_SEGMENTS_MIN_SEGMENT_CHARS", 30)
+        # 当调用方明确传入了更小的 threshold（例如证据兜底时的 0.08），
+        # 需要同步放松 min_pair_quality_pct 否则会出现：前面已经允许低相似度进入，
+        # 但后面的质量百分比过滤又把它们全部清空（导致 segments 为空）。
+        if threshold_is_explicit and threshold < default_threshold:
+            min_pair_quality_pct = min(min_pair_quality_pct, float(threshold) * 100.0)
+
+        for i, (seg1, orig_i) in enumerate(compare_segments1):
+            if not seg1.strip() or len(seg1.strip()) < min_length:
                 continue
-            
-            for j in range(min(compare_count * 2, len(compare_segments2))):
-                seg2 = compare_segments2[j]
-                if not seg2.strip():
+            for j, (seg2, orig_j) in enumerate(compare_segments2):
+                if not seg2.strip() or len(seg2.strip()) < min_length:
                     continue
-                
+
                 seg_similarity = self.calculate_similarity(seg1, seg2)
-                
+
                 if seg_similarity >= adjusted_threshold:
-                    pos1 = i * window_size
-                    pos2 = j * window_size
+                    pos1 = orig_i * window_size
+                    pos2 = orig_j * window_size
                     
                     similar_segments.append({
                         "text1_segment": seg1,
@@ -176,26 +270,26 @@ class SimilarityService:
                         "position2": pos2
                     })
         
-        # Limit results
-        if len(similar_segments) > 5:
-            similar_segments = similar_segments[:5]
-        
-        # If no segments found, return sample
+        filtered_segments = []
+        for s in similar_segments:
+            pct = float(s.get("similarity", 0) or 0)
+            if pct < min_pair_quality_pct:
+                continue
+            t1 = (s.get("text1_segment") or "").strip()
+            t2 = (s.get("text2_segment") or "").strip()
+            if min(len(t1), len(t2)) < min_seg_chars:
+                continue
+            filtered_segments.append(s)
+        similar_segments = filtered_segments
+
+        if len(similar_segments) > max_segments:
+            similar_segments = similar_segments[:max_segments]
+
         if not similar_segments:
-            sample_text1 = text1[:150] + "..." if len(text1) > 150 else text1
-            sample_text2 = text2[:150] + "..." if len(text2) > 150 else text2
-            
-            return [{
-                "text1_segment": sample_text1,
-                "text2_segment": sample_text2,
-                "similarity": round(overall_similarity * 100, 2),
-                "position1": 0,
-                "position2": 0
-            }]
-        
-        # Sort by similarity
+            return []
+
         similar_segments.sort(key=lambda x: x['similarity'], reverse=True)
-        
+
         return similar_segments
     
     def _split_into_segments(self, text: str, segment_size: int) -> List[str]:

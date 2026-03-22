@@ -22,7 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
 from app.config import settings
 from app.database import engine, Base, SessionLocal
-from app.api import assignments, submissions, grading, rules, analytics, files, document_preview, llm_config, audit_logs, similarity, history_docs, quick_check, export, batch
+from app.api import assignments, submissions, grading, rules, analytics, files, document_preview, llm_config, audit_logs, similarity, history_docs, quick_check, export, batch, papers_v1
 from app.api.grading import mark_stale_batch_tasks
 from app.utils.logger import get_logger
 from app.utils.exceptions import BaseAppException
@@ -181,6 +181,7 @@ app.include_router(history_docs.router)
 app.include_router(quick_check.router)
 app.include_router(export.router)
 app.include_router(batch.router)
+app.include_router(papers_v1.router)
 
 
 @app.get("/")

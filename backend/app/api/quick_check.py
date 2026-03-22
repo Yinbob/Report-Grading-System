@@ -5,7 +5,7 @@ import os
 import asyncio
 import time
 import json
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form
 from sqlalchemy.orm import Session
 from app.database import get_db
@@ -13,6 +13,9 @@ from app.models.history_document import HistoryDocument
 from app.models.llm_config import UserLLMConfig
 from app.core.file_processor.processor import FileProcessor
 from app.core.similarity.service import SimilarityService
+from app.plagiarism.preprocess import DocumentParser
+from app.plagiarism.exceptions import PlagiarismPreprocessError
+from app.plagiarism.pipeline import run_pipeline, run_pipeline_with_meta
 from app.core.llm_integration.client import LLMClient
 from app.config import settings
 from app.utils.api_key_crypto import decrypt_api_key
@@ -74,10 +77,197 @@ def clear_history_docs_cache():
     logger.debug("历史文档缓存已清除")
 
 
+def parse_plagiarism_text_like_quick_check(
+    file_processor: FileProcessor,
+    file_content: bytes,
+    filename: str,
+) -> Tuple[str, Any, str]:
+    """
+    与单文件快检 _parse_upload 一致：.doc 先转 docx；优先「评阅人签字 + 文件名题目」裁切正文；
+    失败则第 1 页起全文。供历史库入库等与快检对齐的正文来源。
+    返回 (text_for_similarity, sentences_full, full_text_for_llm)。
+    """
+    content_to_use = file_content
+    name_to_use = os.path.basename(filename)
+    if name_to_use.lower().endswith(".doc"):
+        try:
+            docx_bytes = file_processor.doc_to_docx(file_content, name_to_use)
+            content_to_use = docx_bytes
+            name_to_use = (
+                name_to_use[:-4] + ".docx" if name_to_use.lower().endswith(".doc") else name_to_use
+            )
+        except Exception:
+            pass
+    sentences_full = None
+    text_for_similarity = ""
+    full_text_for_llm = ""
+
+    filtered_pair = _try_quick_check_template_filtered_body(
+        file_processor, content_to_use, name_to_use
+    )
+    if filtered_pair:
+        text_for_similarity, sentences_full = filtered_pair[0], filtered_pair[1]
+        full_text_for_llm = filtered_pair[0]
+    else:
+        try:
+            text_for_similarity = file_processor.parse_file_content(
+                content_to_use, name_to_use, start_from_page=1
+            )
+        except (PlagiarismPreprocessError, Exception):
+            text_for_similarity = ""
+
+        try:
+            parser = DocumentParser()
+            sentences_full = parser.parse_from_bytes(
+                content_to_use, name_to_use, paper_id="", start_from_page=1
+            )
+        except (PlagiarismPreprocessError, Exception):
+            sentences_full = None
+
+        full_text_for_llm = text_for_similarity
+
+    return (text_for_similarity, sentences_full, full_text_for_llm)
+
+
+def _try_quick_check_template_filtered_body(
+    file_processor: FileProcessor,
+    content_to_use: bytes,
+    name_to_use: str,
+) -> Optional[Tuple[str, List[Any]]]:
+    try:
+        from io import BytesIO
+        from docx import Document
+        from app.core.metadata_extractor.extractor import MetadataExtractor
+        from app.core.document_structure.structure_converter import DocumentStructureConverter
+        import re
+
+        doc = Document(BytesIO(content_to_use))
+
+        template_end_idx = None
+        for idx, para in enumerate(doc.paragraphs):
+            ptxt = (para.text or "").strip()
+            if "评阅人签字" in ptxt:
+                template_end_idx = idx
+                break
+
+        report_title = ""
+        try:
+            meta = MetadataExtractor().extract_from_filename(name_to_use)
+            report_title = meta.get("assignment_title", "") or ""
+        except Exception:
+            report_title = ""
+
+        def normalize_text(t: str) -> str:
+            t = re.sub(r"\s+", "", t or "")
+            t = re.sub(r"[：:、，,。.（）()【】\[\]《》]", "", t)
+            return t.lower()
+
+        def is_report_title_match(paragraph_text: str) -> bool:
+            if not report_title.strip():
+                return False
+            title_norm = normalize_text(report_title)
+            para_norm = normalize_text(paragraph_text)
+            if not title_norm or not para_norm:
+                return False
+            if title_norm in para_norm or para_norm in title_norm:
+                return True
+            if len(title_norm) > 5:
+                half_len = len(title_norm) // 2
+                return (
+                    title_norm[:half_len] in para_norm
+                    or title_norm[half_len:] in para_norm
+                )
+            return False
+
+        content_start_idx = 0
+        if template_end_idx is not None:
+            if report_title.strip():
+                search_start = template_end_idx + 1
+                search_limit = min(search_start + 50, len(doc.paragraphs))
+                found = None
+                for idx in range(search_start, search_limit):
+                    ptxt = (doc.paragraphs[idx].text or "").strip()
+                    if not ptxt:
+                        continue
+                    if is_report_title_match(ptxt):
+                        found = idx
+                        break
+                content_start_idx = found if found is not None else template_end_idx
+            else:
+                content_start_idx = template_end_idx
+
+        start_exclusive = (content_start_idx or 0) + 1
+        filtered_parts: List[str] = []
+        for i, para in enumerate(doc.paragraphs):
+            if i >= start_exclusive:
+                ptxt = (para.text or "").strip()
+                if ptxt:
+                    filtered_parts.append(ptxt)
+
+        table_anchor_map = {}
+        try:
+            converter = DocumentStructureConverter()
+            table_anchor_map = converter._get_table_anchor_paragraph_indices(doc)
+        except Exception:
+            table_anchor_map = {}
+
+        for table_idx, table in enumerate(doc.tables):
+            anchor = table_anchor_map.get(table_idx)
+            if anchor is not None and anchor <= content_start_idx:
+                continue
+            try:
+                table_md = file_processor._table_to_markdown(table)
+            except Exception:
+                table_md = ""
+            if table_md and table_md.strip():
+                filtered_parts.append(table_md)
+
+        filtered_raw = "\n".join(filtered_parts).strip()
+        if not filtered_raw:
+            return None
+
+        parser = DocumentParser()
+        sentences_full = parser._raw_to_sentences(filtered_raw, paper_id="")
+        return (filtered_raw, sentences_full)
+    except Exception:
+        return None
+
+
+def _llm_body_text_for_history_path(
+    file_processor: FileProcessor,
+    file_path: Optional[str],
+    fallback_text: str,
+) -> str:
+    if not file_path or not os.path.isfile(file_path):
+        return fallback_text or ""
+    try:
+        with open(file_path, "rb") as f:
+            content = f.read()
+        name = os.path.basename(file_path)
+        if name.lower().endswith(".doc"):
+            try:
+                content = file_processor.doc_to_docx(content, name)
+                name = name[:-4] + ".docx" if name.lower().endswith(".doc") else name
+            except Exception:
+                return fallback_text or ""
+        if not name.lower().endswith(".docx"):
+            return fallback_text or ""
+        got = _try_quick_check_template_filtered_body(file_processor, content, name)
+        if got:
+            return got[0]
+    except Exception:
+        pass
+    return fallback_text or ""
+
+
 @router.post("/similarity")
 async def quick_check_similarity(
     file: UploadFile = File(...),
     max_docs: Optional[int] = Form(None),
+    exclude_doc_id: Optional[int] = Form(None),
+    use_vector: Optional[bool] = Form(None),
+    use_reranker: Optional[bool] = Form(None),
+    use_llm_judge: Optional[bool] = Form(None),
     db: Session = Depends(get_db)
 ):
     """快速查重：与历史文档库对比，max_docs 为 None 时与全部历史文档对比"""
@@ -92,7 +282,7 @@ async def quick_check_similarity(
     file_processor = FileProcessor()
     file_content = await file.read()
     file_size = len(file_content)
-    
+
     # 验证文件大小（100MB限制）
     MAX_SIZE = 100 * 1024 * 1024  # 100MB
     if file_size > MAX_SIZE:
@@ -110,13 +300,19 @@ async def quick_check_similarity(
                 detail=f"文件格式验证失败: {validation_error}"
             )
 
-    # 解析文档内容
-    try:
-        new_text = await asyncio.get_event_loop().run_in_executor(
-            executor, file_processor.parse_file_content, file_content, file.filename, 5
+    def _parse_upload() -> Tuple[str, Any, str]:
+        return parse_plagiarism_text_like_quick_check(
+            file_processor, file_content, file.filename
         )
+    parse_timeout = getattr(settings, "FILE_PARSE_TIMEOUT", 30) or 30
+    try:
+        new_text, query_sentences, new_text_full_for_llm = await asyncio.wait_for(
+            asyncio.get_event_loop().run_in_executor(executor, _parse_upload),
+            timeout=parse_timeout,
+        )
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=408, detail=f"文件解析超时（超过{parse_timeout}秒）")
     except ValueError as e:
-        # 对于文件格式问题，给出更明确的错误信息
         error_msg = str(e)
         if "损坏" in error_msg or "验证失败" in error_msg or "NULL" in error_msg:
             raise HTTPException(
@@ -150,48 +346,116 @@ async def quick_check_similarity(
             "message": "历史文档库为空，无法进行查重"
         }
     
-    # 使用SimilarityService计算相似度
     similarity_service = SimilarityService(db)
-    
-    # 并行计算每个文档的相似度（限制并发数量）
-    MAX_CONCURRENT = 10  # 最多同时处理10个文档
-    
-    async def process_doc(doc: HistoryDocument):
-        try:
-            # 只计算相似度，不查找相似片段（提高性能）
-            similarity = similarity_service.calculate_similarity(new_text, doc.text_content or "")
-            
-            # 只对相似度较高的文档查找相似片段
-            similar_segments = []
-            if similarity >= 0.15:  # 只对相似度>=15%的文档查找片段
-                similar_segments = similarity_service.find_similar_segments(new_text, doc.text_content or "")
-            
-            return {
-                "doc_id": doc.id,
-                "filename": doc.filename,
-                "similarity": round(similarity * 100, 2),
-                "similar_segments": similar_segments
-            }
-        except Exception as e:
-            logger.warning(
-                f"处理文档失败 - 文档ID: {doc.id}",
-                extra={"doc_id": doc.id},
-                exc_info=True
+    comparison_docs = [
+        {"doc_id": doc.id, "filename": doc.filename, "text": doc.text_content or "", "file_path": doc.file_path}
+        for doc in history_docs
+    ]
+    if exclude_doc_id is not None:
+        comparison_docs = [d for d in comparison_docs if str(d.get("doc_id")) != str(exclude_doc_id)]
+    if not comparison_docs:
+        return {
+            "original_file": file.filename,
+            "total_docs_checked": 0,
+            "results": [],
+            "message": "排除自身后无可比对历史文档"
+        }
+    try:
+        logger.info(
+            "查重开关(单文件): use_vector=%s, use_reranker=%s, use_llm_judge=%s",
+            use_vector,
+            use_reranker,
+            use_llm_judge,
+        )
+    except Exception:
+        pass
+
+    llm_doc_texts_full: Dict[str, str] = {
+        str(d.get("doc_id", "")): _llm_body_text_for_history_path(
+            file_processor, d.get("file_path"), d.get("text") or ""
+        )
+        for d in comparison_docs
+    }
+
+    # 构造用于第五层语义终审的 LLMClient：优先使用当前项目的用户大模型配置；若没有则不启用第五层
+    llm_client_for_plagiarism: Optional[LLMClient] = None
+    try:
+        llm_config = db.query(UserLLMConfig).filter(
+            UserLLMConfig.user_id == 1,
+            UserLLMConfig.is_active == True
+        ).first()
+        if llm_config:
+            api_key = decrypt_api_key(llm_config.api_key, settings.SECRET_KEY) or llm_config.api_key
+            llm_client_for_plagiarism = LLMClient(
+                api_key=api_key,
+                api_base=llm_config.api_base,
+                model=llm_config.model,
+                timeout=llm_config.timeout,
+                max_retries=llm_config.max_retries,
+                request_interval_seconds=llm_config.request_interval_seconds,
             )
-            return None
-    
-    # 分批处理，避免同时处理太多文档
-    results = []
-    for i in range(0, len(history_docs), MAX_CONCURRENT):
-        batch = history_docs[i:i + MAX_CONCURRENT]
-        batch_results = await asyncio.gather(*[process_doc(doc) for doc in batch])
-        results.extend([r for r in batch_results if r is not None])
-    
-    # 按相似度降序排序
-    results.sort(key=lambda x: x["similarity"], reverse=True)
+    except Exception:
+        llm_client_for_plagiarism = None
+
+    loop = asyncio.get_event_loop()
+
+    def _run_pipeline():
+        return run_pipeline_with_meta(
+            new_text,
+            comparison_docs,
+            similarity_service,
+            query_sentences=query_sentences,
+            llm_client=llm_client_for_plagiarism,
+            llm_query_text_full=new_text_full_for_llm,
+            llm_doc_texts_full=llm_doc_texts_full,
+            use_vector=use_vector,
+            use_reranker=use_reranker,
+            use_llm_judge=use_llm_judge,
+        )
+
+    results, pipeline_meta = await loop.run_in_executor(executor, _run_pipeline)
 
     # 性能监控：记录总耗时
     total_time = time.time() - total_start_time
+    # 查重结果日志（便于排查与调优）
+    try:
+        top_n = min(3, len(results))
+        top_slice = results[:top_n]
+        logger.info(
+            "快速查重完成 - 文件: %s, 对比文档数: %s, 前 %s 个相似结果: %s",
+            file.filename,
+            len(results),
+            top_n,
+            [
+                {
+                    "doc_id": r.get("doc_id"),
+                    "filename": r.get("filename"),
+                    "similarity": r.get("similarity"),
+                }
+                for r in top_slice
+            ],
+        )
+        for r in top_slice:
+            segments = r.get("similar_segments") or []
+            logger.info(
+                "对比片段 - doc_id=%s, filename=%s, segments=%s",
+                r.get("doc_id"),
+                r.get("filename"),
+                len(segments),
+            )
+            for idx, seg in enumerate(segments[:3], start=1):
+                text1 = str(seg.get("text1_segment", ""))
+                text2 = str(seg.get("text2_segment", ""))
+                logger.info(
+                    "片段#%s 相似度=%.2f%%\ntext1=%s\ntext2=%s",
+                    idx,
+                    float(seg.get("similarity", 0)),
+                    text1[:300] + ("..." if len(text1) > 300 else ""),
+                    text2[:300] + ("..." if len(text2) > 300 else ""),
+                )
+    except Exception:
+        # 日志本身不影响主流程
+        pass
     logger.info(
         f"查重完成 - 文件: {file.filename}, "
         f"检查文档数: {len(results)}, "
@@ -202,18 +466,29 @@ async def quick_check_similarity(
     return {
         "original_file": file.filename,
         "total_docs_checked": len(results),
-        "results": results
+        "results": results,
+        "pipeline_meta": pipeline_meta,
     }
 
 
 @router.post("/similarity-batch")
 async def quick_check_similarity_batch(
     files: List[UploadFile] = File(...),
+    use_reranker: Optional[bool] = Form(None),
+    use_llm_judge: Optional[bool] = Form(None),
     db: Session = Depends(get_db)
 ):
     """批量快速查重：文件之间互相比较"""
     try:
         logger.info(f"收到批量查重请求，文件数量: {len(files) if files else 0}")
+        try:
+            logger.info(
+                "查重开关(批量互查): use_reranker=%s, use_llm_judge=%s",
+                use_reranker,
+                use_llm_judge,
+            )
+        except Exception:
+            pass
         
         if not files or len(files) == 0:
             raise HTTPException(
@@ -293,12 +568,12 @@ async def quick_check_similarity_batch(
                             # DOC文件需要顺序执行，使用锁
                             async with doc_conversion_lock:
                                 text = await asyncio.get_event_loop().run_in_executor(
-                                    executor, file_processor.parse_file_content, file_content, file.filename, 5
+                                    executor, file_processor.parse_file_content, file_content, file.filename, 1
                                 )
                         else:
                             # DOCX文件可以并发执行
                             text = await asyncio.get_event_loop().run_in_executor(
-                                executor, file_processor.parse_file_content, file_content, file.filename, 5
+                                executor, file_processor.parse_file_content, file_content, file.filename, 1
                             )
                     else:
                         continue  # Skip unsupported file formats
@@ -347,60 +622,75 @@ async def quick_check_similarity_batch(
         
         logger.info(f"成功解析 {len(file_texts)} 个文件，开始进行相似度比较...")
         
-        # 处理每个文件：只与同一批次的其他文件比较
-        # 初始化所有文件的结果列表
         all_results = {filename: [] for filename in file_texts.keys()}
-        
-        # 计算总比较次数：组合数 C(n,2) = n * (n-1) / 2
-        # 30个文件 = 30 * 29 / 2 = 435次比较（避免重复比较）
         total_comparisons = len(file_texts) * (len(file_texts) - 1) // 2
         current_comparison = 0
-        
         file_list = list(file_texts.items())
-        
-        # 只比较一次，但结果双向记录
+
+        llm_client_for_plagiarism = None
+        try:
+            llm_config = db.query(UserLLMConfig).filter(
+                UserLLMConfig.user_id == 1,
+                UserLLMConfig.is_active == True
+            ).first()
+            if llm_config:
+                api_key = decrypt_api_key(llm_config.api_key, settings.SECRET_KEY) or llm_config.api_key
+                llm_client_for_plagiarism = LLMClient(
+                    api_key=api_key,
+                    api_base=llm_config.api_base,
+                    model=llm_config.model,
+                    timeout=llm_config.timeout,
+                    max_retries=llm_config.max_retries,
+                    request_interval_seconds=llm_config.request_interval_seconds,
+                )
+        except Exception:
+            pass
+
         for idx in range(len(file_list)):
             filename, text = file_list[idx]
-            
-            # 只与索引大于当前文件的文件比较，避免重复比较
             for other_idx in range(idx + 1, len(file_list)):
                 other_filename, other_text = file_list[other_idx]
-                
                 try:
                     current_comparison += 1
                     if current_comparison % 50 == 0 or current_comparison == total_comparisons:
                         percent = (current_comparison * 100) // total_comparisons if total_comparisons > 0 else 0
                         logger.debug(f"相似度比较进度: {current_comparison}/{total_comparisons} ({percent}%)")
-                    
-                    similarity = similarity_service.calculate_similarity(text, other_text)
-                    # 记录所有相似度结果（包括低相似度的，让用户看到完整对比）
-                    similar_segments = []
-                    if similarity >= 0.15:  # 只对相似度>=15%的查找相似片段
-                        similar_segments = similarity_service.find_similar_segments(text, other_text)
-                    
-                    similarity_percent = round(similarity * 100, 2)
-                    
-                    # 双向记录结果：两个文件都能看到彼此的相似度
+
+                    comparison_docs = [{"doc_id": f"batch_{other_filename}", "filename": other_filename, "text": other_text}]
+                    pipeline_results, _ = run_pipeline(
+                        text,
+                        comparison_docs,
+                        similarity_service,
+                        query_sentences=None,
+                        llm_client=llm_client_for_plagiarism,
+                        batch_mode=True,
+                        use_reranker=use_reranker,
+                        use_llm_judge=use_llm_judge,
+                    )
+                    result = pipeline_results[0] if pipeline_results else None
+                    if result:
+                        similarity_percent = result.get("similarity", 0)
+                        similar_segments = result.get("similar_segments", [])
+                    else:
+                        similarity_percent = round(similarity_service.calculate_similarity(text, other_text) * 100, 2)
+                        similar_segments = similarity_service.find_similar_segments(text, other_text) if similarity_percent >= 15 else []
+
                     all_results[filename].append({
                         "doc_id": f"batch_{other_filename}",
                         "filename": other_filename,
                         "similarity": similarity_percent,
                         "similar_segments": similar_segments,
-                        "source": "batch"  # 标记为同一批次
+                        "source": "batch"
                     })
-                    
                     all_results[other_filename].append({
                         "doc_id": f"batch_{filename}",
                         "filename": filename,
                         "similarity": similarity_percent,
                         "similar_segments": similar_segments,
-                        "source": "batch"  # 标记为同一批次
+                        "source": "batch"
                     })
                 except Exception as e:
-                    logger.warning(
-                        f"比较文件失败: {filename} vs {other_filename}",
-                        exc_info=True
-                    )
+                    logger.warning(f"比较文件失败: {filename} vs {other_filename}", exc_info=True)
                     continue
         
         # 更新完成进度
@@ -484,7 +774,7 @@ async def quick_check_score(
     # 解析文档内容
     try:
         text = await asyncio.get_event_loop().run_in_executor(
-            executor, file_processor.parse_file_content, file_content, file.filename, 5
+            executor, file_processor.parse_file_content, file_content, file.filename, 1
         )
     except ValueError as e:
         # 对于文件格式问题，给出更明确的错误信息

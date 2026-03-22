@@ -4,12 +4,14 @@ History Documents API routes
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import OperationalError
 from app.database import get_db
 from app.models.history_document import HistoryDocument
 from app.schemas.history_document import HistoryDocumentResponse, HistoryDocumentListResponse
 from app.core.file_processor.processor import FileProcessor
 from app.core.similarity.service import SimilarityService
-from app.api.quick_check import clear_history_docs_cache
+from app.api.quick_check import clear_history_docs_cache, parse_plagiarism_text_like_quick_check
+from app.plagiarism.sync_index import index_history_document, remove_history_document_index
 import os
 
 router = APIRouter(prefix="/api/history-docs", tags=["history-docs"])
@@ -62,10 +64,12 @@ async def upload_history_document(
             detail=f"文件大小超过{MAX_SIZE / 1024 / 1024}MB"
         )
     
-    # 解析文档内容（先解析，用于重复检查）
+    # 解析文档内容（与快检单文件查重相同：模板「评阅人签字+题目」优先，失败则第 1 页全文）
     try:
-        text_content = file_processor.parse_file_content(file_content, file.filename, start_from_page=5)
-    except Exception as e:
+        text_content, _, _ = parse_plagiarism_text_like_quick_check(
+            file_processor, file_content, file.filename
+        )
+    except Exception:
         text_content = ""
 
     # 与历史库查重：相似度>=threshold 视为重复
@@ -109,7 +113,12 @@ async def upload_history_document(
     db.commit()
     db.refresh(history_doc)
 
-    # 清除历史文档缓存，确保下次查询时获取最新数据
+    try:
+        # 复用同一个 Session；索引起始页与入库正文一致（自第 1 页全文）
+        index_history_document(db, str(history_doc.id), history_doc.file_path, start_from_page=1)
+    except Exception:
+        pass
+
     clear_history_docs_cache()
 
     try:
@@ -140,27 +149,47 @@ async def upload_history_documents_batch(
         )
     file_processor = FileProcessor()
     similarity_service = SimilarityService(db)
-    existing_docs = list(db.query(HistoryDocument).filter(
-        HistoryDocument.text_content.isnot(None),
-        HistoryDocument.text_content != ""
-    ).all())
+    existing_docs = list(
+        db.query(HistoryDocument).filter(
+            HistoryDocument.text_content.isnot(None),
+            HistoryDocument.text_content != ""
+        ).all()
+    )
+    # 记录当前库中已存在的 (filename, file_size) 组合，用于跨请求去重
+    existing_keys = {
+        (os.path.basename(doc.filename or ""), int(doc.file_size or 0))
+        for doc in existing_docs
+    }
     MAX_SIZE = 100 * 1024 * 1024
     success_count = 0
     failed_files = []
+    seen_in_batch = set()
     for file in files:
         if not file or not file.filename:
             continue
         safe_name = os.path.basename(file.filename)
+        # 同一次批量上传中，按文件名去重，避免前端重复提交同一文件
+        if safe_name in seen_in_batch:
+            failed_files.append(
+                {
+                    "filename": safe_name,
+                    "reason": "同一次批量上传中重复文件，已自动跳过",
+                }
+            )
+            continue
         if not safe_name.endswith((".doc", ".docx")):
             failed_files.append({"filename": safe_name, "reason": "只支持.doc和.docx"})
             continue
         try:
             file_content = await file.read()
-            if len(file_content) > MAX_SIZE:
+            size = len(file_content)
+            if size > MAX_SIZE:
                 failed_files.append({"filename": safe_name, "reason": "文件超过100MB"})
                 continue
             try:
-                text_content = file_processor.parse_file_content(file_content, file.filename, start_from_page=5)
+                text_content, _, _ = parse_plagiarism_text_like_quick_check(
+                    file_processor, file_content, safe_name
+                )
             except Exception:
                 text_content = ""
             if text_content and text_content.strip() and existing_docs:
@@ -173,21 +202,42 @@ async def upload_history_documents_batch(
                         break
                 if is_dup:
                     continue
-            file_path = await file_processor.save_file(file_content, file.filename, "history_docs")
+            # 跨请求按照 (文件名, 大小) 做一次防御性去重，避免误操作导致重复入库
+            key = (safe_name, size)
+            if key in existing_keys:
+                failed_files.append(
+                    {
+                        "filename": safe_name,
+                        "reason": "历史文档库中已存在同名且大小相同的文件，已跳过",
+                    }
+                )
+                continue
+
+            file_path = await file_processor.save_file(file_content, safe_name, "history_docs")
             history_doc = HistoryDocument(
-                filename=file.filename,
+                filename=safe_name,
                 file_path=file_path,
                 text_content=text_content,
-                file_size=len(file_content),
+                file_size=size,
                 uploaded_by=None
             )
             db.add(history_doc)
             db.flush()
             existing_docs.append(history_doc)
+            existing_keys.add(key)
+            try:
+                index_history_document(db, str(history_doc.id), history_doc.file_path, start_from_page=1)
+            except Exception:
+                pass
             success_count += 1
         except Exception as e:
+            db.rollback()
             failed_files.append({"filename": safe_name, "reason": str(e)})
-    db.commit()
+    try:
+        db.commit()
+    except OperationalError as e:
+        db.rollback()
+        failed_files.append({"filename": "__batch__", "reason": f"数据库提交失败: {e}"})
     clear_history_docs_cache()
     return {
         "success_count": success_count,
@@ -218,11 +268,15 @@ async def delete_history_document(
             logger = get_logger("history_docs")
             logger.warning(f"删除文件失败: {doc.file_path}", exc_info=True)
     
-    # 删除数据库记录
+    paper_id = str(doc.id)
     db.delete(doc)
     db.commit()
 
-    # 清除历史文档缓存，确保下次查询时获取最新数据
+    try:
+        remove_history_document_index(db, paper_id)
+    except Exception:
+        pass
+
     clear_history_docs_cache()
 
     return {"message": "文档已删除"}
