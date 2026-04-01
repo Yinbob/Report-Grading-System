@@ -131,7 +131,7 @@ class AutoGrader:
                 prompt_templates[rule_section_type] = rule.prompt_template
                 section_scores[rule_section_type] = {
                     'max_score': rule.max_score,
-                    'weight': rule.weight,
+                    'weight': 1.0,
                     'rule_id': rule.id
                 }
 
@@ -147,7 +147,7 @@ class AutoGrader:
                     prompt_templates[rule_section_type] = rule.prompt_template
                     section_scores[rule_section_type] = {
                         'max_score': rule.max_score,
-                        'weight': rule.weight,
+                        'weight': 1.0,
                         'rule_id': rule.id
                     }
                     logger.info(f"模糊匹配成功: '{fallback_match}' -> '{rule_section_type}'")
@@ -325,6 +325,7 @@ class AutoGrader:
         grading_results = await self.llm_client.batch_grade_sections(
             sections_to_grade,
             prompt_templates,
+            section_max_scores={k: v.get("max_score", 10.0) for k, v in section_scores.items()},
             student_name=student_name,
             course_name=course_name
         )
@@ -350,7 +351,6 @@ class AutoGrader:
         for section_type, result in grading_results.items():
             if section_type in section_scores:
                 max_score = section_scores[section_type]['max_score']
-                weight = section_scores[section_type]['weight']
                 if result.get('grading_failed'):
                     score = 0.0
                     deduction = max_score
@@ -361,14 +361,16 @@ class AutoGrader:
                 detailed_scores[section_type] = {
                     'score': score,
                     'max_score': max_score,
+                    'weight': 1.0,
                     'deduction': deduction if not result.get('grading_failed') else max_score,
                     'reason': result.get('reason', ''),
                     'suggestion': result.get('suggestion', ''),
                     'examples': result.get('examples', []),
+                    'details': result.get('details', []),
                     'confidence': result.get('confidence', 0.5)
                 }
 
-                total_score += score * weight
+                total_score += score
                 confidence_scores.append(result.get('confidence', 0.5))
 
         # Calculate average confidence

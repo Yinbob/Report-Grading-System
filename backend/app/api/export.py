@@ -33,6 +33,9 @@ async def export_score_result(
 ):
     """导出评分结果为Word文档"""
     try:
+        import json
+        from app.utils.grading_merge import merge_manual_and_ai_scores, detailed_scores_teacher_override_grading_failed
+
         filename = request.filename or "评分结果"
         # 清理文件名，移除路径分隔符
         import re
@@ -41,6 +44,51 @@ async def export_score_result(
             filename = os.path.basename(filename)
         
         score_result = request.score_result
+
+        manual = score_result.get("manual_scores")
+        ai = score_result.get("ai_analysis")
+        course_name = score_result.get("course_name")
+        if isinstance(manual, str):
+            try:
+                manual = json.loads(manual)
+            except json.JSONDecodeError:
+                manual = None
+        if isinstance(ai, str):
+            try:
+                ai = json.loads(ai)
+            except json.JSONDecodeError:
+                ai = None
+
+        merged_total = None
+        if isinstance(ai, dict):
+            if not isinstance(manual, dict):
+                manual = {}
+            merged, merged_total = merge_manual_and_ai_scores(
+                db,
+                manual_scores=manual,
+                ai_analysis=ai,
+                course_name=course_name,
+            )
+            detailed_scores = merged
+            if not detailed_scores and score_result.get("detailed_scores") is not None:
+                detailed_scores = score_result.get("detailed_scores")
+                if isinstance(detailed_scores, str):
+                    try:
+                        detailed_scores = json.loads(detailed_scores)
+                    except json.JSONDecodeError:
+                        detailed_scores = {}
+                if isinstance(detailed_scores, dict):
+                    detailed_scores = detailed_scores_teacher_override_grading_failed(detailed_scores)
+                merged_total = None
+        else:
+            detailed_scores = score_result.get("detailed_scores")
+            if isinstance(detailed_scores, str):
+                try:
+                    detailed_scores = json.loads(detailed_scores)
+                except json.JSONDecodeError:
+                    detailed_scores = {}
+            if isinstance(detailed_scores, dict):
+                detailed_scores = detailed_scores_teacher_override_grading_failed(detailed_scores)
         
         # 创建Word文档
         doc = Document()
@@ -49,14 +97,13 @@ async def export_score_result(
         doc.add_heading('文档评分结果', 0)
         
         # 添加评分分数
-        score = score_result.get("score", 0)
+        score = merged_total if merged_total is not None else score_result.get("score", 0)
         if isinstance(score, (int, float)):
             doc.add_heading(f'总得分：{score:.2f}分', 1)
         else:
             doc.add_heading(f'总得分：{score}分', 1)
         
         # 添加详细评分（如果有detailed_scores）
-        detailed_scores = score_result.get("detailed_scores")
         if detailed_scores:
             doc.add_heading('详细评分', 2)
             if isinstance(detailed_scores, dict):
@@ -178,30 +225,100 @@ async def export_score_result_pdf(
             filename = os.path.basename(filename)
         
         score_result = request.score_result
-        
-        # 解析detailed_scores（可能是JSON字符串或字典）
-        detailed_scores_raw = score_result.get("detailed_scores", {})
-        if isinstance(detailed_scores_raw, str):
+
+        from app.utils.grading_merge import merge_manual_and_ai_scores, detailed_scores_teacher_override_grading_failed
+
+        manual = score_result.get("manual_scores")
+        ai = score_result.get("ai_analysis")
+        course_name = score_result.get("course_name")
+        if isinstance(manual, str):
             try:
-                detailed_scores_dict = json.loads(detailed_scores_raw)
-            except:
-                detailed_scores_dict = {}
-        else:
-            detailed_scores_dict = detailed_scores_raw
-        
-        # 构建PDF生成器需要的格式
-        # 直接使用实际的章节名称，不进行映射（因为PDF生成器现在支持动态章节）
+                manual = json.loads(manual)
+            except json.JSONDecodeError:
+                manual = None
+        if isinstance(ai, str):
+            try:
+                ai = json.loads(ai)
+            except json.JSONDecodeError:
+                ai = None
+
         pdf_detailed_scores = {}
+        merged_total = None
+        detailed_scores_dict = {}
+
+        if isinstance(ai, dict):
+            if not isinstance(manual, dict):
+                manual = {}
+            merged, merged_total = merge_manual_and_ai_scores(
+                db,
+                manual_scores=manual,
+                ai_analysis=ai,
+                course_name=course_name,
+            )
+            for section_name, info in merged.items():
+                if not isinstance(info, dict):
+                    continue
+                entry = {
+                    'score': float(info.get('score', 0) or 0),
+                    'max_score': float(info.get('max_score', 10) or 10),
+                    'deduction': float(info.get('deduction', 0) or 0),
+                    'reason': info.get('reason', '') or '',
+                    'suggestion': info.get('suggestion', '') or '',
+                }
+                if info.get('grading_failed'):
+                    entry['grading_failed'] = True
+                pdf_detailed_scores[section_name] = entry
+            if not pdf_detailed_scores and score_result.get("detailed_scores") is not None:
+                detailed_scores_raw = score_result.get("detailed_scores", {})
+                if isinstance(detailed_scores_raw, str):
+                    try:
+                        detailed_scores_dict = json.loads(detailed_scores_raw)
+                    except json.JSONDecodeError:
+                        detailed_scores_dict = {}
+                else:
+                    detailed_scores_dict = detailed_scores_raw
+                if isinstance(detailed_scores_dict, dict):
+                    detailed_scores_dict = detailed_scores_teacher_override_grading_failed(detailed_scores_dict)
+                else:
+                    detailed_scores_dict = detailed_scores_dict or {}
+                merged_total = None
+        else:
+            # 解析detailed_scores（可能是JSON字符串或字典）
+            detailed_scores_raw = score_result.get("detailed_scores", {})
+            if isinstance(detailed_scores_raw, str):
+                try:
+                    detailed_scores_dict = json.loads(detailed_scores_raw)
+                except json.JSONDecodeError:
+                    detailed_scores_dict = {}
+            else:
+                detailed_scores_dict = detailed_scores_raw
+            if isinstance(detailed_scores_dict, dict):
+                detailed_scores_dict = detailed_scores_teacher_override_grading_failed(detailed_scores_dict)
+            else:
+                detailed_scores_dict = detailed_scores_dict or {}
         
-        # 处理detailed_scores
-        if isinstance(detailed_scores_dict, dict):
+        # 构建PDF生成器需要的格式（无 manual+ai 合并时）
+        if not pdf_detailed_scores and isinstance(detailed_scores_dict, dict):
             for section_name, score_info in detailed_scores_dict.items():
+                grading_failed = False
                 if isinstance(score_info, dict):
-                    score = score_info.get('score', 0)
                     max_score = score_info.get('max_score', 10)
                     reason = score_info.get('reason', '') or score_info.get('comment', '')
                     suggestion = score_info.get('suggestion', '')
-                    deduction = score_info.get('deduction', max_score - score)
+                    grading_failed = bool(score_info.get('grading_failed', False))
+                    if grading_failed:
+                        score = 0.0
+                        deduction = max_score
+                    else:
+                        if score_info.get('score') is not None and score_info.get('score') != '':
+                            score = score_info.get('score', 0)
+                            deduction = score_info.get('deduction', max_score - score)
+                        elif score_info.get('score_deduction') is not None:
+                            deduction = score_info.get('score_deduction', 0)
+                            score = max(0, max_score - deduction)
+                        else:
+                            score = 0
+                            deduction = score_info.get('deduction', max_score - score)
                 else:
                     # 如果score_info不是字典，尝试转换
                     score = float(score_info) if isinstance(score_info, (int, float)) else 0
@@ -211,17 +328,35 @@ async def export_score_result_pdf(
                     deduction = max_score - score
                 
                 # 直接使用section_name作为key，保持原始章节名称
-                pdf_detailed_scores[section_name] = {
+                try:
+                    score = float(score)
+                except (TypeError, ValueError):
+                    score = 0.0
+                try:
+                    max_score = float(max_score)
+                except (TypeError, ValueError):
+                    max_score = 10.0
+                try:
+                    deduction = float(deduction)
+                except (TypeError, ValueError):
+                    deduction = max_score - score
+                score = max(0.0, min(score, max_score))
+                deduction = max(0.0, max_score - score)
+
+                entry = {
                     'score': score,
                     'max_score': max_score,
                     'deduction': deduction,
                     'reason': reason,
                     'suggestion': suggestion
                 }
+                if grading_failed:
+                    entry['grading_failed'] = True
+                pdf_detailed_scores[section_name] = entry
         
         # 构建grading_data
         grading_data = {
-            'total_score': score_result.get("score", 0),
+            'total_score': merged_total if merged_total is not None else score_result.get("score", 0),
             'detailed_scores': pdf_detailed_scores,
             'overall_comment': '',
             'improvement_suggestions': score_result.get("suggestion", "")

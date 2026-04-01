@@ -10,6 +10,7 @@ from app.models.audit_log import AuditLog, LogAction
 from app.models.batch_task import BatchGradingTask, BatchTaskStatus
 from app.models.history_document import HistoryDocument
 from app.models.teacher_document import TeacherDocument
+from app.models.plagiarism_task import PlagiarismCheckTask, PlagiarismTaskStatus
 
 __all__ = [
     "User",
@@ -27,5 +28,7 @@ __all__ = [
     "BatchTaskStatus",
     "HistoryDocument",
     "TeacherDocument",
+    "PlagiarismCheckTask",
+    "PlagiarismTaskStatus",
 ]
 

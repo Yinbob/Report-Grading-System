@@ -1,6 +1,7 @@
 """
 Batch Processing API routes - Process multiple files at once
 """
+from pathlib import Path
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
 from sqlalchemy.orm import Session
@@ -13,6 +14,7 @@ from app.core.llm_integration.client import LLMClient
 from app.config import settings
 from app.utils.api_key_crypto import decrypt_api_key
 from app.utils.logger import get_logger
+from app.core.prompt_config.loader import get_yaml_str
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from pydantic import BaseModel
@@ -20,6 +22,7 @@ from typing import Dict, Any
 
 router = APIRouter(prefix="/api/batch", tags=["batch"])
 logger = get_logger("batch")
+_SCORING_YAML = Path(__file__).resolve().parent / "prompts" / "scoring.yaml"
 
 # 创建线程池执行器
 executor = ThreadPoolExecutor(max_workers=4)
@@ -252,27 +255,15 @@ async def batch_score(
                 executor, file_processor.parse_file_content, content, file.filename, 5
             )
             text_preview = text[:8000]
-            prompt = f"""
-            请你作为一名专业的论文评分专家，根据以下评分标准对提供的论文进行评分：
-            
-            评分标准：
-            {default_criteria}
-            
-            论文内容：
-            {text_preview}
-            
-            请按照以下格式输出评分结果：
-            1. 总得分：[0-100之间的数字]
-            2. 评分理由：详细说明论文的优点和不足之处，每个要点都要有具体的依据，严格按照评分标准的每个指标进行评分
-            3. 改进建议：针对论文的不足提出具体的改进建议
-            
-            请确保评分客观公正，理由充分，建议具体可行，严格按照评分标准进行评分。
-            """
-            
+            prompt = get_yaml_str(_SCORING_YAML, "batch_user").format(
+                default_criteria=default_criteria,
+                text_preview=text_preview,
+            )
+
             # 调用LLM进行评分
             system_message = {
                 "role": "system",
-                "content": "你是一名专业的文档评分专家，擅长根据给定标准对文档进行客观公正的评分。"
+                "content": get_yaml_str(_SCORING_YAML, "system"),
             }
             user_message = {
                 "role": "user",

@@ -1,20 +1,20 @@
 import asyncio
 import json
 import time
+from pathlib import Path
 from typing import Optional
+import concurrent.futures
 
 from app.config import settings
 from app.core.llm_integration.client import LLMClient
+from app.core.prompt_config.loader import get_yaml_str
 from app.plagiarism.exceptions import LLMJudgeError
 from app.plagiarism.plagiarism_log import get_plagiarism_logger, layer_timer
 from app.plagiarism.llm_judge.models import JudgementResult
 
 logger = get_plagiarism_logger("llm_judge")
 
-SYSTEM_PROMPT = """你是一名学术查重专家。请对比两段文本的相似程度，判断是否存在抄袭、意译或仅为巧合。
-请严格按照 JSON 格式输出，不要包含其他说明。输出格式：
-{"similarity_score": 0.0-1.0 的浮点数, "reasoning": "判断理由（中文）", "key_matches": ["关键相似点1", "关键相似点2"], "verdict": "plagiarism"|"paraphrase"|"coincidence"}
-其中 verdict 含义：plagiarism=抄袭，paraphrase=意译/改写，coincidence=巧合。"""
+_LLM_JUDGE_PROMPTS = Path(__file__).resolve().parent / "prompts" / "judge.yaml"
 
 
 def _parse_json_from_text(text: str) -> dict:
@@ -55,11 +55,13 @@ class LLMJudge:
         self,
         source: str,
         target: str,
-        mode: str = "paraphrase",
+        mode: str = "final_review",
     ) -> JudgementResult:
         """
         使用项目现有的 LLMClient 进行查重终审。
         这是一个同步方法，内部会在独立线程中通过 asyncio.run 调用异步 API。
+
+        mode: 传入提示词【模式】占位符，须为 final_review（流水线终审）或 quick_screen（纯 LLM 快速查重）。
         """
         k = self._cache_key(source, target, mode)
         if k in self._cache:
@@ -72,14 +74,13 @@ class LLMJudge:
         client = self._ensure_client()
 
         with layer_timer(logger, "llm_judge"):
-            prompt = (
-                f"【模式】{mode}\n"
-                f"【待检文本】\n{source}\n\n"
-                f"【对比文本】\n{target}\n\n"
-                "请严格按照 System 指令输出 JSON。"
+            prompt = get_yaml_str(_LLM_JUDGE_PROMPTS, "user_template").format(
+                mode=mode,
+                source=source,
+                target=target,
             )
             messages = [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": get_yaml_str(_LLM_JUDGE_PROMPTS, "system")},
                 {"role": "user", "content": prompt},
             ]
 
@@ -87,7 +88,22 @@ class LLMJudge:
             for attempt in range(self.max_retries):
                 try:
                     # 在同步环境中调用异步 LLMClient
-                    raw = asyncio.run(client.call_api(messages, temperature=0.0))  # type: ignore[arg-type]
+                    # FastAPI 的 async 路由内可能已存在 running loop；此时不能直接 asyncio.run，否则会导致协程未 await 警告。
+                    try:
+                        asyncio.get_running_loop()
+                        in_running_loop = True
+                    except RuntimeError:
+                        in_running_loop = False
+
+                    if not in_running_loop:
+                        raw = asyncio.run(client.call_api(messages, temperature=0.0))  # type: ignore[arg-type]
+                    else:
+                        # 在独立线程启动新事件循环执行协程，避免嵌套事件循环
+                        def _call() -> str:
+                            return asyncio.run(client.call_api(messages, temperature=0.0))  # type: ignore[arg-type]
+
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+                            raw = ex.submit(_call).result()
                     if not raw:
                         raise LLMJudgeError("LLM 返回空结果")
                     data = _parse_json_from_text(raw)

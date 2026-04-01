@@ -22,6 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
 from app.config import settings
 from app.database import engine, Base, SessionLocal
+import app.models.plagiarism_task  # noqa: F401 注册 plagiarism_check_tasks 表
 from app.api import assignments, submissions, grading, rules, analytics, files, document_preview, llm_config, audit_logs, similarity, history_docs, quick_check, export, batch, papers_v1
 from app.api.grading import mark_stale_batch_tasks
 from app.utils.logger import get_logger
@@ -59,7 +60,7 @@ async def _stale_batch_tasks_loop(interval_seconds: int = 300):
         try:
             n = await loop.run_in_executor(None, _sync_stale_batch_tasks_cleanup)
             if n > 0:
-                logger.info("僵死任务清理: 已将 %s 个 RUNNING 批改任务标记为 FAILED", n)
+                logger.info("僵死任务清理: 已将 %s 个未结束的批改任务标记为 FAILED", n)
         except Exception as e:
             logger.warning("僵死批改任务清理失败: %s", e)
 

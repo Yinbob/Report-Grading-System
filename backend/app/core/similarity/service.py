@@ -22,6 +22,28 @@ class SimilarityService:
         self.db = db
         self.file_processor = FileProcessor()
         self.progress_callback = None  # 进度回调函数
+
+    def _sequence_similarity_fast(self, text1: str, text2: str) -> float:
+        """
+        轻量级序列相似度（用于长文本兜底）：
+        - 取开头与结尾拼接，避免只看开头漏掉后文抄袭
+        - 使用 SequenceMatcher（在截断后文本上），避免 O(n*m) DP 爆炸
+        """
+        max_chars = int(getattr(settings, "PLAGIARISM_TEXTSIM_MAX_CHARS", 8000) or 8000)
+        max_chars = max(1000, min(max_chars, 20000))
+
+        def _head_tail(s: str) -> str:
+            s = (s or "").strip()
+            if len(s) <= max_chars:
+                return s
+            half = max_chars // 2
+            return s[:half] + "\n...\n" + s[-half:]
+
+        a = _head_tail(text1)
+        b = _head_tail(text2)
+        if not a or not b:
+            return 0.0
+        return difflib.SequenceMatcher(None, a, b).ratio()
     
     def texts_near_duplicate(self, text1: str, text2: str) -> bool:
         """
@@ -111,20 +133,35 @@ class SimilarityService:
         union = len(set1.union(set2))
         jaccard_similarity = intersection / union if union > 0 else 0.0
         
-        # Method 3: Word sequence similarity (最长公共子串)
-        # 使用动态规划找到最长公共子串
-        max_match = 0
-        dp = [[0] * (len(words2) + 1) for _ in range(len(words1) + 1)]
-        
-        for i in range(1, len(words1) + 1):
-            for j in range(1, len(words2) + 1):
-                if words1[i - 1] == words2[j - 1]:
-                    dp[i][j] = dp[i - 1][j - 1] + 1
-                    max_match = max(max_match, dp[i][j])
-                else:
-                    dp[i][j] = 0
-        
-        sequence_similarity = max_match / max(len(words1), len(words2)) if max(len(words1), len(words2)) > 0 else 0.0
+        # Method 3: Word sequence similarity
+        # 注意：原实现对 words 做“最长公共子串”的 O(n*m) DP，长文会导致严重性能问题（快检历史库对比易超时）。
+        # 策略：短文本保留 DP；长文本降级为截断版 SequenceMatcher。
+        n1 = len(words1)
+        n2 = len(words2)
+        max_n = max(n1, n2, 1)
+        # 控制 DP 的上限，避免内存/时间爆炸
+        max_dp_cells = int(getattr(settings, "PLAGIARISM_TEXTSIM_MAX_DP_CELLS", 200_000) or 200_000)
+        max_dp_cells = max(10_000, min(max_dp_cells, 5_000_000))
+        use_dp = (n1 + 1) * (n2 + 1) <= max_dp_cells
+
+        if use_dp:
+            max_match = 0
+            dp = [[0] * (n2 + 1) for _ in range(n1 + 1)]
+            for i in range(1, n1 + 1):
+                wi = words1[i - 1]
+                row = dp[i]
+                prev_row = dp[i - 1]
+                for j in range(1, n2 + 1):
+                    if wi == words2[j - 1]:
+                        v = prev_row[j - 1] + 1
+                        row[j] = v
+                        if v > max_match:
+                            max_match = v
+                    else:
+                        row[j] = 0
+            sequence_similarity = max_match / max_n
+        else:
+            sequence_similarity = self._sequence_similarity_fast(text1, text2)
         
         # Weighted average
         final_similarity = (char_overlap * 0.3 + jaccard_similarity * 0.4 + sequence_similarity * 0.3)

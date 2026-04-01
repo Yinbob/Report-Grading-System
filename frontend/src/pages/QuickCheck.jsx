@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useRef } from 'react'
-import { Upload, Button, Card, Tabs, message, Progress, Table, Typography, Divider, Space, Tag, Collapse, Alert, Select, Popconfirm, Switch, Tooltip } from 'antd'
+import React, { useState, useEffect, useRef, useMemo } from 'react'
+import { Upload, Button, Card, Tabs, message, Progress, Table, Typography, Divider, Space, Tag, Collapse, Alert, Select, Popconfirm, Switch, Tooltip, Segmented } from 'antd'
 import { UploadOutlined, FileTextOutlined, SearchOutlined, StarOutlined, DownloadOutlined, DatabaseOutlined, DeleteOutlined } from '@ant-design/icons'
 import api, { getErrorMessage } from '../services/api'
 import './QuickCheck.css'
@@ -33,11 +33,18 @@ const QuickCheck = () => {
   const [useVector, setUseVector] = useState(true)
   const [useReranker, setUseReranker] = useState(true)
   const [useLLMJudge, setUseLLMJudge] = useState(true)
+  /** 单文件查重：混合流水线 vs 纯大模型独立路径 */
+  const [plagiarismCheckMode, setPlagiarismCheckMode] = useState('mixed')
+  /** 纯大模型：异步任务 + 轮询（否则同步 POST similarity-llm-only） */
+  const [llmOnlyAsync, setLlmOnlyAsync] = useState(true)
+  const plagiarismTaskPollRef = useRef(null)
 
   // 目录上传时 antd Upload 的 onChange 会对每个文件触发一次：
   // 用防抖 + ref 锁确保一次选择文件夹只发起一次 /history-docs/batch 请求
   const historyBatchUploadTimerRef = useRef(null)
   const historyBatchUploadInFlightRef = useRef(false)
+  // antd Upload(directory) 可能短时间多次触发 onChange，这里用 ref 硬锁避免重复发起批量互查
+  const similarityBatchInFlightRef = useRef(false)
 
   // 状态持久化key
   const BATCH_STATE_KEY = 'quick_check_batch_state'
@@ -180,6 +187,15 @@ const QuickCheck = () => {
     }
   }, [activeTab])
 
+  useEffect(() => {
+    return () => {
+      if (plagiarismTaskPollRef.current != null) {
+        clearInterval(plagiarismTaskPollRef.current)
+        plagiarismTaskPollRef.current = null
+      }
+    }
+  }, [])
+
   const handleCheckSimilarity = async (file, silent = false, options = {}) => {
     // 检查文件类型
     const isWordFile = file.name.toLowerCase().endsWith('.doc') || file.name.toLowerCase().endsWith('.docx')
@@ -207,14 +223,29 @@ const QuickCheck = () => {
       setUploadProgress(0)
       setUploadingFile(file.name)
       setStreamProgress({ progress: 0, message: '开始上传文件...', status: 'active' })
-      message.info(`开始上传文件：${file.name}`)
+      message.info(
+        plagiarismCheckMode === 'llm_only'
+          ? (llmOnlyAsync
+            ? `已提交纯大模型异步查重任务：${file.name}`
+            : `开始纯大模型查重（较慢、按篇调用 LLM）：${file.name}`)
+          : `开始上传文件：${file.name}`
+      )
     }
 
     let eventSource = null
+    let deferLoadingReset = false
 
     try {
-      // 启动流式进度监听
-      if (!silent) {
+      if (plagiarismTaskPollRef.current != null) {
+        clearInterval(plagiarismTaskPollRef.current)
+        plagiarismTaskPollRef.current = null
+      }
+
+      const useAsyncLlm =
+        plagiarismCheckMode === 'llm_only' && llmOnlyAsync && !silent
+
+      // 启动流式进度监听（纯大模型异步任务用轮询进度，不用 SSE）
+      if (!silent && !useAsyncLlm) {
         eventSource = new EventSource(`${api.defaults.baseURL}/quick-check/similarity/stream`)
 
         eventSource.onmessage = (event) => {
@@ -252,13 +283,19 @@ const QuickCheck = () => {
       if (options.excludeDocId != null) {
         formData.append('exclude_doc_id', String(options.excludeDocId))
       }
-      formData.append('use_vector', String(!!useVector))
-      formData.append('use_reranker', String(!!useReranker))
-      formData.append('use_llm_judge', String(!!useLLMJudge))
+      const similarityUrl =
+        plagiarismCheckMode === 'llm_only'
+          ? (useAsyncLlm ? '/quick-check/similarity-llm-only/async' : '/quick-check/similarity-llm-only')
+          : '/quick-check/similarity'
+      if (plagiarismCheckMode === 'mixed') {
+        formData.append('use_vector', String(!!useVector))
+        formData.append('use_reranker', String(!!useReranker))
+        formData.append('use_llm_judge', String(!!useLLMJudge))
+      }
 
       const config = {
         headers: {},
-        timeout: 900000, // 查重含语义+重排+LLM 可能较久，15 分钟
+        timeout: useAsyncLlm ? 120000 : 900000, // 异步仅上传+建任务；同步最长 15 分钟
         onUploadProgress: (progressEvent) => {
           if (!silent && progressEvent.total) {
             const percentCompleted = Math.round((progressEvent.loaded * 100) / progressEvent.total)
@@ -272,39 +309,137 @@ const QuickCheck = () => {
         },
       }
 
-      const response = await api.post('/quick-check/similarity', formData, config)
+      const response = await api.post(similarityUrl, formData, config)
+
+      if (useAsyncLlm) {
+        const taskId = response.data?.task_id
+        if (!taskId) {
+          throw new Error('未返回 task_id')
+        }
+        deferLoadingReset = true
+        if (!silent) {
+          setStreamProgress({
+            progress: 0,
+            message: response.data?.status === 'pending' ? '任务已提交，排队执行…' : '处理中…',
+            status: 'active',
+          })
+        }
+
+        const releaseCheckUi = () => {
+          if (silent) return
+          setLoading(false)
+          setUploadProgress(0)
+          setUploadingFile(null)
+          setTimeout(() => {
+            setStreamProgress(null)
+          }, 2000)
+        }
+
+        const pollOnce = async () => {
+          const { data } = await api.get(`/quick-check/task/${taskId}`, { timeout: 60000 })
+          if (!silent) {
+            setStreamProgress({
+              progress: Math.min(100, Number(data.progress_percent) || 0),
+              message: data.progress_message || '处理中…',
+              status: 'active',
+            })
+          }
+          if (data.status === 'completed') {
+            if (plagiarismTaskPollRef.current != null) {
+              clearInterval(plagiarismTaskPollRef.current)
+              plagiarismTaskPollRef.current = null
+            }
+            if (!silent) {
+              if (data.result) {
+                setCheckResult(data.result)
+                saveSingleResult(data.result)
+                message.success('纯大模型查重完成（异步，结果为模型推断，仅供参考）')
+              } else {
+                message.warning('任务已完成但未返回结果')
+              }
+              setStreamProgress({ progress: 100, message: '查重完成！', status: 'success' })
+              releaseCheckUi()
+            }
+            return 'done'
+          }
+          if (data.status === 'failed') {
+            if (plagiarismTaskPollRef.current != null) {
+              clearInterval(plagiarismTaskPollRef.current)
+              plagiarismTaskPollRef.current = null
+            }
+            if (!silent) {
+              message.error(data.error || '异步查重任务失败')
+              setStreamProgress((prev) => prev ? { ...prev, status: 'exception', message: '任务失败' } : null)
+              releaseCheckUi()
+            }
+            return 'failed'
+          }
+          return 'continue'
+        }
+
+        const r0 = await pollOnce()
+        if (r0 === 'continue') {
+          plagiarismTaskPollRef.current = setInterval(() => {
+            void (async () => {
+              try {
+                await pollOnce()
+              } catch (err) {
+                if (plagiarismTaskPollRef.current != null) {
+                  clearInterval(plagiarismTaskPollRef.current)
+                  plagiarismTaskPollRef.current = null
+                }
+                if (!silent) {
+                  message.error(`轮询失败：${getErrorMessage(err, '请稍后重试')}`)
+                  setStreamProgress((prev) => prev ? { ...prev, status: 'exception', message: '轮询失败' } : null)
+                  releaseCheckUi()
+                }
+              }
+            })()
+          }, 1500)
+        }
+
+        return response.data
+      }
 
       if (!silent) {
         setCheckResult(response.data)
         const meta = response.data?.pipeline_meta
-        if (meta?.fallback && (useVector || useReranker || useLLMJudge)) {
-          message.warning(`已回退到文本相似度（原因：${meta.fallback_reason || 'unknown'}）`)
+        if (meta?.mode === 'llm_only') {
+          message.success('纯大模型查重完成（结果为模型推断，仅供参考）')
+        } else {
+          if (meta?.fallback && (useVector || useReranker || useLLMJudge)) {
+            message.warning(`已回退到文本相似度（原因：${meta.fallback_reason || 'unknown'}）`)
+          }
+          message.success('查重完成！')
         }
         setStreamProgress({ progress: 100, message: '查重完成！', status: 'success' })
-        message.success('查重完成！')
-        // 保存结果到本地存储
         saveSingleResult(response.data)
       }
 
       return response.data
     } catch (error) {
       console.error('查重失败:', error)
+      if (plagiarismTaskPollRef.current != null) {
+        clearInterval(plagiarismTaskPollRef.current)
+        plagiarismTaskPollRef.current = null
+      }
       if (!silent) {
         setStreamProgress(prev => prev ? { ...prev, status: 'exception', message: '查重失败' } : { progress: 0, message: '查重失败', status: 'exception' })
         message.error(`查重失败：${getErrorMessage(error, '请稍后重试')}`)
-      }
-      return null
-    } finally {
-      if (!silent) {
         setLoading(false)
         setUploadProgress(0)
         setUploadingFile(null)
-        // 延迟清除流式进度，让用户看到完成状态
+      }
+      return null
+    } finally {
+      if (!silent && !deferLoadingReset) {
+        setLoading(false)
+        setUploadProgress(0)
+        setUploadingFile(null)
         setTimeout(() => {
           setStreamProgress(null)
         }, 2000)
       }
-      // 关闭EventSource连接
       if (eventSource) {
         eventSource.close()
       }
@@ -470,19 +605,22 @@ const QuickCheck = () => {
 
   const handleBatchUpload = async (files) => {
     // 防止重复提交
-    if (isBatchProcessing) {
+    if (isBatchProcessing || similarityBatchInFlightRef.current) {
       console.log('批量处理正在进行中，跳过此次请求')
       return
     }
+    similarityBatchInFlightRef.current = true
     
     const wordFiles = files.filter(file => {
       const isWordFile = file.name.toLowerCase().endsWith('.doc') || file.name.toLowerCase().endsWith('.docx')
       const isLt100M = file.size / 1024 / 1024 < 100
-      return isWordFile && isLt100M
+      const isOfficeTemp = (file.name || '').startsWith('~$')
+      return isWordFile && isLt100M && !isOfficeTemp
     })
     
     if (wordFiles.length === 0) {
       message.error('未找到符合条件的Word文档！')
+      similarityBatchInFlightRef.current = false
       return
     }
     
@@ -640,6 +778,7 @@ const QuickCheck = () => {
         // finally块中不再重复设置状态，因为已经在try/catch中处理了
         // 这里只确保isBatchProcessing为false
         setIsBatchProcessing(false)
+        similarityBatchInFlightRef.current = false
       }
     } else {
       // 批量评分：仍然使用逐个处理的方式
@@ -763,52 +902,76 @@ const QuickCheck = () => {
     }
   }
 
-  const similarityColumns = [
-    {
-      title: '文档ID',
-      dataIndex: 'doc_id',
-      key: 'doc_id',
-      width: 80,
-    },
-    {
-      title: '文件名',
-      dataIndex: 'filename',
-      key: 'filename',
-      ellipsis: true,
-    },
-    {
-      title: '相似度',
-      dataIndex: 'similarity',
-      key: 'similarity',
-      width: 220,
-      render: (text, record) => (
-        <Space direction="vertical" size={0}>
-          <Space>
-            <Progress
-              percent={Number(text)}
-              size="small"
-              showInfo={false}
-              status={text > 80 ? 'exception' : text > 30 ? 'active' : 'normal'}
-              style={{ width: 100 }}
-            />
-            <Text strong>{text}%</Text>
+  const similarityColumns = useMemo(() => {
+    const verdictTag = (v) => {
+      if (!v) return null
+      const map = {
+        plagiarism: { color: 'red', label: '抄袭' },
+        paraphrase: { color: 'orange', label: '改写/意译' },
+        coincidence: { color: 'default', label: '巧合/无关' },
+      }
+      const x = map[v] || { color: 'default', label: v }
+      return <Tag color={x.color}>{x.label}</Tag>
+    }
+    const cols = [
+      {
+        title: '文档ID',
+        dataIndex: 'doc_id',
+        key: 'doc_id',
+        width: 80,
+      },
+      {
+        title: '文件名',
+        dataIndex: 'filename',
+        key: 'filename',
+        ellipsis: true,
+      },
+    ]
+    if (checkResult?.pipeline_meta?.mode === 'llm_only') {
+      cols.push({
+        title: '模型裁决',
+        dataIndex: 'llm_verdict',
+        key: 'llm_verdict',
+        width: 110,
+        render: (v) => verdictTag(v),
+      })
+    }
+    cols.push(
+      {
+        title: '相似度',
+        dataIndex: 'similarity',
+        key: 'similarity',
+        width: 220,
+        render: (text, record) => (
+          <Space direction="vertical" size={0}>
+            <Space>
+              <Progress
+                percent={Number(text)}
+                size="small"
+                showInfo={false}
+                status={text > 80 ? 'exception' : text > 30 ? 'active' : 'normal'}
+                style={{ width: 100 }}
+              />
+              <Text strong>{text}%</Text>
+            </Space>
+            {record.lexical_similarity != null && record.reranker_max_similarity != null && (
+              <Text type="secondary" style={{ fontSize: 11 }}>
+                字面 {record.lexical_similarity}% · 重排 {record.reranker_max_similarity}%
+              </Text>
+            )}
           </Space>
-          {record.lexical_similarity != null && record.reranker_max_similarity != null && (
-            <Text type="secondary" style={{ fontSize: 11 }}>
-              字面 {record.lexical_similarity}% · 重排 {record.reranker_max_similarity}%
-            </Text>
-          )}
-        </Space>
-      ),
-    },
-    {
-      title: '相似片段数',
-      dataIndex: 'similar_segments',
-      key: 'similar_segments',
-      width: 120,
-      render: (segments) => segments?.length || 0,
-    },
-  ]
+        ),
+      },
+      {
+        title: '相似片段数',
+        dataIndex: 'similar_segments',
+        key: 'similar_segments',
+        width: 120,
+        render: (segments) => segments?.length || 0,
+      }
+    )
+    return cols
+  }, [checkResult?.pipeline_meta?.mode])
 
   return (
     <div className="quick-check-container">
@@ -858,6 +1021,24 @@ const QuickCheck = () => {
                   </Button>
                   {uploadMode === 'single' && (
                     <>
+                      <Tooltip title="混合：指纹+向量+重排+可选 LLM 终审。纯大模型：仅按篇调用 LLM，不跑向量/重排；受环境变量篇数与字数上限约束，更慢、更耗 token。">
+                        <Segmented
+                          size="small"
+                          value={plagiarismCheckMode}
+                          onChange={setPlagiarismCheckMode}
+                          options={[
+                            { value: 'mixed', label: '混合查重' },
+                            { value: 'llm_only', label: '纯大模型' },
+                          ]}
+                        />
+                      </Tooltip>
+                      {plagiarismCheckMode === 'llm_only' && (
+                        <Tooltip title="开启：提交后台任务并轮询进度（可关 SSE 假进度）。关闭：单次请求长连接等待直至算完。">
+                          <span style={{ marginLeft: 8 }}>
+                            异步任务 <Switch size="small" checked={llmOnlyAsync} onChange={setLlmOnlyAsync} />
+                          </span>
+                        </Tooltip>
+                      )}
                       <span style={{ marginLeft: 8 }}>对比范围：</span>
                       <Select
                         value={maxDocs}
@@ -873,25 +1054,27 @@ const QuickCheck = () => {
                           { value: 1000, label: '最近1000条' },
                         ]}
                       />
-                      <span style={{ marginLeft: 12 }}>启用层：</span>
-                      <Tooltip title="语义查重层 = 向量召回（Faiss/Embedding） + 重排精排（CrossEncoder）。关闭后将直接走文本相似度回退，速度快但效果弱。">
-                        <span>
-                          语义查重层 <Switch size="small" checked={useVector && useReranker} onChange={(v) => {
-                            // 对用户表现为一层，内部同时控制向量 + 重排
-                            setUseVector(v)
-                            setUseReranker(v)
-                            if (!v) {
-                              // 语义查重关闭时，LLM 也不再可用
-                              setUseLLMJudge(false)
-                            }
-                          }} />
-                        </span>
-                      </Tooltip>
-                      <Tooltip title="LLM语义终审。依赖语义查重层；使用“前端大模型配置”里启用的模型配置。">
-                        <span style={{ marginLeft: 8 }}>
-                          LLM语义终审 <Switch size="small" checked={useLLMJudge} disabled={!useVector || !useReranker} onChange={setUseLLMJudge} />
-                        </span>
-                      </Tooltip>
+                      {plagiarismCheckMode === 'mixed' && (
+                        <>
+                          <span style={{ marginLeft: 12 }}>启用层：</span>
+                          <Tooltip title="语义查重层 = 向量召回（Faiss/Embedding） + 重排精排（CrossEncoder）。关闭后将直接走文本相似度回退，速度快但效果弱。">
+                            <span>
+                              语义查重层 <Switch size="small" checked={useVector && useReranker} onChange={(v) => {
+                                setUseVector(v)
+                                setUseReranker(v)
+                                if (!v) {
+                                  setUseLLMJudge(false)
+                                }
+                              }} />
+                            </span>
+                          </Tooltip>
+                          <Tooltip title="LLM语义终审。依赖语义查重层；使用系统中启用的模型配置（user_id=1）。">
+                            <span style={{ marginLeft: 8 }}>
+                              LLM语义终审 <Switch size="small" checked={useLLMJudge} disabled={!useVector || !useReranker} onChange={setUseLLMJudge} />
+                            </span>
+                          </Tooltip>
+                        </>
+                      )}
                     </>
                   )}
                 </Space>
@@ -1005,7 +1188,16 @@ const QuickCheck = () => {
               {/* 单个文件查重结果 */}
               {checkResult && uploadMode === 'single' && (
                 <div style={{ marginTop: 20 }}>
-                  {checkResult.pipeline_meta?.fallback && (
+                  {checkResult.pipeline_meta?.mode === 'llm_only' && (
+                    <Alert
+                      message="纯大模型查重模式"
+                      description="未使用向量/重排；相似度与说明来自大模型，仅供参考。具体对比篇数、正文截断长度与并发由服务端 PLAGIARISM_LLM_ONLY_* 配置。"
+                      type="info"
+                      showIcon
+                      style={{ marginBottom: 12 }}
+                    />
+                  )}
+                  {checkResult.pipeline_meta?.fallback && checkResult.pipeline_meta?.mode !== 'llm_only' && (
                     <Alert
                       message="本次查重已回退到文本相似度"
                       description={`原因：${checkResult.pipeline_meta?.fallback_reason || 'unknown'}。若你希望启用第3/4/5层，请检查指纹候选是否为空、向量索引是否可用，或打开对应开关。`}
@@ -1019,6 +1211,9 @@ const QuickCheck = () => {
                       <Space>
                         查重结果
                         <Tag color="green">最新结果</Tag>
+                        {checkResult.pipeline_meta?.mode === 'llm_only' && (
+                          <Tag color="purple">纯大模型</Tag>
+                        )}
                       </Space>
                     }
                     extra={
@@ -1047,6 +1242,16 @@ const QuickCheck = () => {
                       expandable={{
                         expandedRowRender: (record) => (
                           <div>
+                            {record.llm_reasoning ? (
+                              <>
+                                <Title level={5}>模型说明</Title>
+                                <Paragraph style={{ whiteSpace: 'pre-wrap' }}>{record.llm_reasoning}</Paragraph>
+                                {record.llm_only_error && (
+                                  <Paragraph type="danger">错误：{record.llm_only_error}</Paragraph>
+                                )}
+                                <Divider />
+                              </>
+                            ) : null}
                             <Title level={5}>相似片段：</Title>
                             {record.similar_segments && record.similar_segments.length > 0 ? (
                               <Collapse>

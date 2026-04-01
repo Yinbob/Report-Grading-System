@@ -478,7 +478,7 @@ def _run_batch_pipeline(
                 if eff_use_llm and llm_client and need_llm:
                     try:
                         from app.plagiarism.llm_judge import LLMJudge
-                        j = LLMJudge(llm_client=llm_client).judge(query_text, text, mode="paraphrase")
+                        j = LLMJudge(llm_client=llm_client).judge(query_text, text, mode="final_review")
                         score = j.similarity_score
                         used_layers["llm_judge"] = True
                     except Exception:
@@ -865,7 +865,7 @@ def run_pipeline(
                             target_for_llm = None
                     if target_for_llm is None:
                         target_for_llm = doc.get("text", "")
-                    j = judge.judge(source_for_llm, target_for_llm, mode="paraphrase")
+                    j = judge.judge(source_for_llm, target_for_llm, mode="final_review")
                     score = j.similarity_score
                     used_layers["llm_judge"] = True
                     llm_judged_for_doc = True

@@ -1,6 +1,10 @@
 """
 Grading rules API routes
 """
+import json
+import re
+from json import JSONDecoder
+from pathlib import Path
 from typing import List, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
 from pydantic import BaseModel
@@ -12,9 +16,45 @@ from app.schemas.grading import GradingRuleCreate, GradingRuleResponse, GradingR
 from app.config import settings
 from app.utils.api_key_crypto import decrypt_api_key
 from app.utils.logger import get_logger
+from app.core.prompt_config.loader import get_yaml_str
 
 router = APIRouter(prefix="/api/grading-rules", tags=["grading-rules"])
 logger = get_logger("rules")
+
+_RULES_PROMPTS = Path(__file__).resolve().parent / "prompts" / "rules.yaml"
+
+
+def _strip_markdown_json_fence(text: str) -> str:
+    t = (text or "").strip()
+    if not t:
+        return t
+    m = re.match(r"^```(?:json)?\s*\r?\n?", t, re.IGNORECASE)
+    if m:
+        t = t[m.end() :]
+    t = t.rstrip()
+    if t.endswith("```"):
+        t = t[:-3].rstrip()
+    return t
+
+
+def _parse_rules_extraction_json(response_text: str) -> Dict[str, Any]:
+    """从 LLM 返回文本解析 {\"rules\": [...]}；支持 ```json 围栏与嵌套大括号。"""
+    text = _strip_markdown_json_fence(response_text)
+    decoder = JSONDecoder()
+    for i, ch in enumerate(text):
+        if ch != "{":
+            continue
+        try:
+            obj, _ = decoder.raw_decode(text, i)
+            if isinstance(obj, dict) and "rules" in obj:
+                return obj
+        except json.JSONDecodeError:
+            continue
+    json_start = text.find("{")
+    json_end = text.rfind("}") + 1
+    if json_start >= 0 and json_end > json_start:
+        return json.loads(text[json_start:json_end])
+    raise ValueError("未找到JSON格式的响应")
 
 
 @router.get("", response_model=List[GradingRuleResponse])
@@ -38,8 +78,10 @@ async def create_rule(
     db: Session = Depends(get_db)
 ):
     """Create a new grading rule"""
+    data = rule_data.dict()
+    data["weight"] = 1.0
     new_rule = GradingRule(
-        **rule_data.dict(),
+        **data,
         created_by=1
     )
     db.add(new_rule)
@@ -78,6 +120,8 @@ async def update_rule(
         )
     
     update_data = rule_update.dict(exclude_unset=True)
+    update_data.pop("weight", None)
+    rule.weight = 1.0
     for key, value in update_data.items():
         setattr(rule, key, value)
     
@@ -163,7 +207,6 @@ async def extract_rules_from_file(
     from pathlib import Path
     import tempfile
     import os
-    import json
     from app.core.file_processor.processor import FileProcessor
     from app.core.llm_integration.client import LLMClient
     
@@ -307,6 +350,9 @@ async def extract_rules_from_file(
                 timeout = settings.LLM_TIMEOUT
                 max_retries = settings.LLM_MAX_RETRIES
 
+            # 规则提取通常更慢，避免过短超时导致前端长时间等待后失败
+            timeout = max(int(timeout or 0), 300)
+
             llm_client = LLMClient(
                 api_key=api_key,
                 api_base=api_base,
@@ -333,50 +379,15 @@ async def extract_rules_from_file(
         else:
             file_content_preview = file_text
         
-        extraction_prompt = f"""请仔细阅读以下文档内容，提取出评分规则信息。
-严格按照文档内容提取评分规则，不要添加任何其他内容。
-
-文档内容：
-{file_content_preview}
-
-请从文档中提取评分规则，每个规则包含以下信息：
-1. 规则名称（name）：规则的名称
-2. 章节类型（section_type）：文档中提到的章节名称，可以是中文或英文，完全按照文档中的实际章节名称提取，不要修改或标准化
-3. 满分（max_score）：该章节的满分，通常是数字
-4. 权重（weight）：该章节的权重，通常是1.0
-5. 评分标准描述（description）：该章节的评分标准和要求
-6. 提示词模板（prompt_template）：用于批改该章节的详细提示词，可以使用变量如 {{section_content}}, {{student_name}}, {{course_name}} 等
-
-重要提示：
-- 章节类型（section_type）必须完全按照文档中实际出现的章节名称提取，可以是任何名称（中文、英文或混合）
-- 不要预设或假设任何特定的章节类型
-- 如果文档中提到了多个章节，为每个章节创建一个规则
-- 如果文档中没有明确的章节划分，请根据文档内容推断合理的章节和评分标准
-
-请以JSON格式输出，格式如下：
-{{
-  "rules": [
-    {{
-      "name": "规则名称",
-      "section_type": "文档中的实际章节名称（完全按照文档提取）",
-      "max_score": 10.0,
-      "weight": 1.0,
-      "description": "规则描述",
-      "prompt_template": "详细的批改提示词模板，可以使用变量如 {{section_content}}, {{student_name}}, {{course_name}} 等"
-    }}
-  ],
-  "course_name": "课程名称（如果文档中有提到）"
-}}
-
-请确保：
-1. section_type完全按照文档中的实际章节名称提取
-2. prompt_template包含详细的评分标准和要求
-3. 所有信息都基于文档内容，不要添加文档中没有的信息"""
+        extraction_tpl = get_yaml_str(_RULES_PROMPTS, "extraction_user")
+        extraction_prompt = extraction_tpl.replace(
+            "__FILE_CONTENT_PREVIEW__", file_content_preview
+        )
 
         # 调用LLM提取规则
         system_message = {
             "role": "system",
-            "content": "你是一位教育专家，擅长从文档中提取和整理评分规则。请仔细分析文档内容，提取出完整的评分规则信息。"
+            "content": get_yaml_str(_RULES_PROMPTS, "extraction_system"),
         }
         user_message = {
             "role": "user",
@@ -391,21 +402,17 @@ async def extract_rules_from_file(
                 detail="LLM返回为空，请检查LLM配置"
             )
         
-        # 解析JSON响应
+        # 解析JSON响应（支持 ```json 围栏、嵌套括号；避免简单 rfind 截断）
         try:
-            # 尝试从响应中提取JSON
-            json_start = response_text.find('{')
-            json_end = response_text.rfind('}') + 1
-            if json_start >= 0 and json_end > json_start:
-                json_str = response_text[json_start:json_end]
-                extracted_data = json.loads(json_str)
-            else:
-                raise ValueError("未找到JSON格式的响应")
-        except (json.JSONDecodeError, ValueError) as e:
-            # 如果解析失败，返回错误信息
+            extracted_data = _parse_rules_extraction_json(response_text)
+        except (json.JSONDecodeError, ValueError):
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"LLM返回格式错误，无法解析。响应内容: {response_text[:500]}"
+                detail=(
+                    "LLM返回格式错误，无法解析为合法 JSON。"
+                    "请重试；若仍失败，请缩短文档或检查模型是否按提示输出纯 JSON（字符串内勿换行，用 \\n）。"
+                    f" 响应片段: {response_text[:500]}"
+                ),
             )
         
         # 验证和格式化返回数据
@@ -426,7 +433,7 @@ async def extract_rules_from_file(
                 "name": rule.get('name', '未命名规则'),
                 "section_type": rule.get('section_type', ''),
                 "max_score": float(rule.get('max_score', 10.0)),
-                "weight": float(rule.get('weight', 1.0)),
+                "weight": 1.0,
                 "description": rule.get('description', ''),
                 "prompt_template": rule.get('prompt_template', ''),
                 "course_name": extracted_course_name
@@ -446,6 +453,12 @@ async def extract_rules_from_file(
         # 提供更友好的错误提示
         if "LLM API Key 未配置" in error_msg:
             error_msg = "LLM API Key 未配置。请先在\"LLM配置\"页面配置LLM API密钥，或检查环境变量设置。"
+        elif "429" in error_msg or "访问量过大" in error_msg or "rate limit" in error_msg.lower():
+            logger.error(f"提取评分规则失败: {error_msg}", exc_info=True)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="模型服务当前繁忙（429），请稍后再试，或更换模型/错峰使用。",
+            )
         elif "LLM API call failed" in error_msg:
             error_msg = f"LLM API调用失败：{error_msg.split(':', 1)[-1] if ':' in error_msg else error_msg}。请检查LLM配置是否正确。"
         elif "timeout" in error_msg.lower():
@@ -599,35 +612,14 @@ async def test_rule(
         prompt = prompt.replace('{student_name}', '测试学生')
         prompt = prompt.replace('{course_name}', rule.course_name or '测试课程')
         
-        # 在提示词末尾添加JSON格式要求
-        json_format_instruction = """
-
-请以JSON格式返回批改结果，格式如下：
-{
-  "score_deduction": 扣分数量（数字，例如：0.5表示扣0.5分，0表示不扣分），
-  "reason": "扣分原因和评价（字符串）",
-  "suggestion": "改进建议（字符串）",
-  "confidence": 置信度（0-1之间的数字，例如：0.9），
-  "examples": ["具体问题示例1（字符串）", "具体问题示例2（字符串）"]
-}
-
-重要说明：
-- score_deduction：根据评分标准，给出应扣的分数（0表示满分，最大不超过满分）
-- reason：详细说明扣分原因和整体评价
-- suggestion：提供具体的改进建议
-- confidence：你对这个评分结果的信心程度（0-1）
-- examples：列出具体的错误或问题示例（数组，可以为空）
-
-请严格按照以上JSON格式返回，不要添加任何其他文字说明。"""
-        
-        prompt = prompt + json_format_instruction
+        prompt = prompt + get_yaml_str(_RULES_PROMPTS, "test_json_suffix")
         
         logger.debug(f"发送给LLM的提示词，长度: {len(prompt)} 字符")
         
         # 调用LLM
         system_msg = {
             "role": "system",
-            "content": "你是一位严格的大学计算机专业教授，正在批改学术综述报告。请严格按照要求返回JSON格式的结果，不要添加任何其他说明文字。"
+            "content": get_yaml_str(_RULES_PROMPTS, "test_system"),
         }
         result = await llm_client.call_api([system_msg, {"role": "user", "content": prompt}], temperature=0.3)
         

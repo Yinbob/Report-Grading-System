@@ -3,11 +3,16 @@
 使用大模型进行智能章节标题匹配
 """
 import json
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
 from app.core.llm_integration.client import LLMClient
+from app.core.prompt_config.loader import get_yaml_str
 from app.utils.logger import get_logger
 
 logger = get_logger("section_matcher")
+
+_SECTION_MATCH_YAML = Path(__file__).resolve().parent / "prompts" / "section_match.yaml"
 
 
 class SectionMatcher:
@@ -71,41 +76,17 @@ class SectionMatcher:
     ) -> str:
         """构建章节匹配的提示词"""
 
-        prompt = f"""你是一个专业的文档分析助手，需要将文档中的章节标题与评分规则中的标准章节类型进行智能匹配。
-
-任务：请为每个评分规则章节找到最匹配的文档章节标题。
-
-文档信息：
-- 课程名称：{course_name}
-- 学生姓名：{student_name}
-
-文档中检测到的章节标题：
-{chr(10).join(f"- {section}" for section in document_sections)}
-
-评分规则中的标准章节类型：
-{chr(10).join(f"- {section}" for section in rule_sections)}
-
-匹配要求：
-1. 一个文档章节只能匹配到一个规则章节
-2. 一个规则章节可以匹配多个文档章节（取最佳匹配）
-3. 优先考虑语义相似性和章节内容的逻辑顺序
-4. 考虑学术论文的常见章节结构和命名习惯
-
-请以JSON格式返回匹配结果，格式如下：
-{{
-    "规则章节名称1": "匹配到的文档章节标题1",
-    "规则章节名称2": "匹配到的文档章节标题2",
-    等等
-}}
-
-说明：
-- 键是评分规则中的章节名称
-- 值是匹配到的文档章节标题，如果没有找到匹配则为空字符串""
-- 只返回规则章节的匹配结果，不要返回其他内容
-
-只返回JSON格式的结果，不要包含其他内容。"""
-
-        return prompt
+        tpl = get_yaml_str(_SECTION_MATCH_YAML, "matching_template")
+        return tpl.format(
+            course_name=course_name or "",
+            student_name=student_name or "",
+            document_sections_bullets="\n".join(
+                f"- {section}" for section in document_sections
+            ),
+            rule_sections_bullets="\n".join(
+                f"- {section}" for section in rule_sections
+            ),
+        )
 
     def _parse_llm_response(
         self,

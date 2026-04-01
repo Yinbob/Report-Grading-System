@@ -241,6 +241,14 @@ class PDFReportGenerator:
             story.append(Paragraph("详细评分", self.styles['SectionTitle']))
             
             score_data = [['评分指标', '满分', '得分', '扣分', '评语']]
+
+            def _grading_failed_truthy(info: Dict) -> bool:
+                v = info.get('grading_failed', False)
+                if isinstance(v, bool):
+                    return v
+                if isinstance(v, str):
+                    return v.strip().lower() in ('true', '1', 'yes')
+                return bool(v)
             
             # 遍历实际的评分项，而不是硬编码
             for section_name, score_info in detailed_scores.items():
@@ -252,8 +260,16 @@ class PDFReportGenerator:
                 max_score_item = score_info.get('max_score')
                 deduction = score_info.get('deduction')
 
-                # 如果score或max_score无效，跳过这一项
-                if score is None or max_score_item is None:
+                if _grading_failed_truthy(score_info):
+                    try:
+                        max_score_item = float(max_score_item) if max_score_item not in (None, '') else 10.0
+                    except (TypeError, ValueError):
+                        max_score_item = 10.0
+                    max_score_item = max_score_item if max_score_item > 0 else 10.0
+                    score = 0.0
+                    deduction = max_score_item
+                elif score is None or max_score_item is None:
+                    # 如果score或max_score无效，跳过这一项
                     continue
 
                 # 确保是数值类型

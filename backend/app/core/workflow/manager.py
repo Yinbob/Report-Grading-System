@@ -91,15 +91,19 @@ class WorkflowManager:
         detailed_scores = ai_result.get('detailed_scores', {})
         manual_scores = {}
         
-        # 将 detailed_scores 转换为 manual_scores_json 格式
+        # 将 detailed_scores 转换为 manual_scores_json 格式（与手动批改字段对齐）
         for section_type, score_info in detailed_scores.items():
             if isinstance(score_info, dict):
+                suggestion = score_info.get('suggestion', '') or ''
                 manual_scores[section_type] = {
                     'score': score_info.get('score', 0.0),
                     'max_score': score_info.get('max_score', 10.0),
-                    'comment': score_info.get('suggestion', ''),
+                    'weight': score_info.get('weight', 1.0),
                     'deduction': score_info.get('deduction', 0.0),
-                    'reason': score_info.get('reason', '')
+                    'reason': score_info.get('reason', ''),
+                    'ai_suggestion': suggestion,
+                    'teacher_comment': '',
+                    'comment': '',
                 }
         
         # 保存动态评分结果
@@ -134,46 +138,20 @@ class WorkflowManager:
         
         Args:
             grading_result: GradingResult object
-            scores: Dict with format {"section_type": {"score": float, "comment": str, "max_score": float, "rule_id": int}, ...}
+            scores: Dict with format {"section_type": {"score", "comment"|"teacher_comment", "max_score", "rule_id", "weight"?}, ...}
             overall_comment: Overall comment string
         """
         import json
-        from app.models.grading import GradingRule
+        from app.core.grading_score import merge_manual_adjust_with_existing
         
         old_score = grading_result.total_score
         
-        # 构建动态评分结果
-        manual_scores = {}
-        total_score = 0.0
+        manual_scores, total_score = merge_manual_adjust_with_existing(
+            self.db,
+            grading_result.manual_scores_json,
+            scores,
+        )
         
-        # 处理动态评分项（基于规则）
-        for section_type, score_info in scores.items():
-            if isinstance(score_info, dict):
-                score = score_info.get('score', 0.0)
-                comment = score_info.get('comment', '')
-                max_score = score_info.get('max_score', 10.0)
-                rule_id = score_info.get('rule_id')
-            else:
-                # 兼容旧格式：直接是分数
-                score = float(score_info) if score_info is not None else 0.0
-                comment = ''
-                max_score = 10.0
-                rule_id = None
-            
-            # 验证分数范围
-            score = max(0.0, min(float(score), float(max_score)))
-            
-            manual_scores[section_type] = {
-                'score': score,
-                'max_score': max_score,
-                'comment': comment,
-                'rule_id': rule_id
-            }
-            
-            # 累加总分（简单相加，不考虑权重）
-            total_score += score
-        
-        # 保存动态评分结果到JSON（不再更新固定字段）
         grading_result.manual_scores_json = json.dumps(manual_scores, ensure_ascii=False)
         grading_result.total_score = total_score
         grading_result.overall_comment = overall_comment

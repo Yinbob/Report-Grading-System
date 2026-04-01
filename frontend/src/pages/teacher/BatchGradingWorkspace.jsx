@@ -3,9 +3,30 @@ import { useParams, useNavigate } from 'react-router-dom'
 import { Card, Row, Col, Form, InputNumber, Input, Button, Collapse, message, Space, Tag, Descriptions, Alert, Divider } from 'antd'
 import { ArrowLeftOutlined, SaveOutlined } from '@ant-design/icons'
 import api, { getErrorMessage } from '../../services/api'
+import { ruleDisplayLabel } from '../../utils/gradingRuleDisplay'
 
 const { Panel } = Collapse
 const { TextArea } = Input
+
+function initialTeacherCommentField(scoreInfo) {
+  if (!scoreInfo || typeof scoreInfo !== 'object') return ''
+  if (scoreInfo.teacher_comment != null && String(scoreInfo.teacher_comment).trim() !== '') {
+    return scoreInfo.teacher_comment
+  }
+  if (scoreInfo.ai_suggestion != null && String(scoreInfo.ai_suggestion).trim() !== '') return ''
+  return ''
+}
+
+function sumWeightedScoresFromRules(values, rules) {
+  if (!rules || !rules.length) return 0
+  let total = 0
+  rules.forEach(rule => {
+    const st = rule.section_type
+    const score = parseFloat(values[`score_${st}`]) || 0
+    total += score
+  })
+  return total
+}
 
 const BatchGradingWorkspace = () => {
   const { id } = useParams()
@@ -26,6 +47,13 @@ const BatchGradingWorkspace = () => {
       loadGradingRules()
     }
   }, [batchResult])
+
+  useEffect(() => {
+    if (gradingRules.length > 0 && batchResult) {
+      const vals = form.getFieldsValue()
+      setTotalScore(sumWeightedScoresFromRules(vals, gradingRules))
+    }
+  }, [gradingRules, batchResult])
 
   const loadGradingRules = async () => {
     try {
@@ -76,7 +104,7 @@ const BatchGradingWorkspace = () => {
           Object.keys(manualScores).forEach(sectionType => {
             const scoreData = manualScores[sectionType]
             initialValues[`score_${sectionType}`] = scoreData.score || 0
-            initialValues[`comment_${sectionType}`] = scoreData.comment || ''
+            initialValues[`comment_${sectionType}`] = initialTeacherCommentField(scoreData)
           })
         } catch (e) {
           console.error('解析手动评分结果失败:', e)
@@ -95,17 +123,10 @@ const BatchGradingWorkspace = () => {
       initialValues.overall_comment = result.overall_comment || ''
       form.setFieldsValue(initialValues)
 
-      // 计算初始总分
       setTimeout(() => {
+        const vals = form.getFieldsValue()
         if (gradingRules.length > 0) {
-          let total = 0
-          gradingRules.forEach(rule => {
-            const sectionType = rule.section_type
-            const scoreKey = `score_${sectionType}`
-            const score = parseFloat(form.getFieldValue(scoreKey)) || 0
-            total += score
-          })
-          setTotalScore(total)
+          setTotalScore(sumWeightedScoresFromRules(vals, gradingRules))
         }
       }, 100)
 
@@ -147,8 +168,10 @@ const BatchGradingWorkspace = () => {
         scores[sectionType] = {
           score: score,
           comment: comment,
+          teacher_comment: comment,
           max_score: rule.max_score,
-          rule_id: rule.id
+          rule_id: rule.id,
+          weight: 1.0
         }
       })
 
@@ -170,14 +193,8 @@ const BatchGradingWorkspace = () => {
     const subscription = form.getFieldsValue()
     const updateTotal = () => {
       if (gradingRules.length > 0) {
-        let total = 0
-        gradingRules.forEach(rule => {
-          const sectionType = rule.section_type
-          const scoreKey = `score_${sectionType}`
-          const score = parseFloat(form.getFieldValue(scoreKey)) || 0
-          total += score
-        })
-        setTotalScore(total)
+        const vals = form.getFieldsValue()
+        setTotalScore(sumWeightedScoresFromRules(vals, gradingRules))
       }
     }
 
@@ -261,7 +278,7 @@ const BatchGradingWorkspace = () => {
                       </Col>
                       <Col span={20}>
                         <Form.Item
-                          label={`${rule.name}（满分：${rule.max_score}分）`}
+                          label={`${ruleDisplayLabel(rule, sectionType)}（满分：${rule.max_score}分）`}
                           name={`comment_${sectionType}`}
                         >
                           <TextArea
@@ -308,7 +325,7 @@ const BatchGradingWorkspace = () => {
                     header={
                       <Space>
                         <span>{docSectionName}</span>
-                        {rule && <span style={{color: '#666'}}>→ {rule.name}</span>}
+                        {rule && <span style={{color: '#666'}}>→ {ruleDisplayLabel(rule, ruleSection)}</span>}
                         {gradingResult && (
                           <Tag color={gradingResult.score_deduction > 0 ? 'orange' : 'green'}>
                             扣分: {gradingResult.score_deduction || 0}
@@ -348,7 +365,7 @@ const BatchGradingWorkspace = () => {
                     key={sectionType}
                     header={
                       <Space>
-                        <span>{rule?.name || sectionType}</span>
+                        <span>{ruleDisplayLabel(rule, sectionType)}</span>
                         <Tag color={section.score_deduction > 0 ? 'orange' : 'green'}>
                           扣分: {section.score_deduction || 0}
                         </Tag>

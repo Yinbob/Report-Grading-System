@@ -3,26 +3,33 @@ Quick Check API routes - Similarity checking and scoring without login
 """
 import os
 import asyncio
+import uuid
+from pathlib import Path
 import time
 import json
 from typing import Optional, List, Dict, Any, Tuple
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form, BackgroundTasks
 from sqlalchemy.orm import Session
-from app.database import get_db
+from app.database import get_db, SessionLocal
 from app.models.history_document import HistoryDocument
+from app.models.plagiarism_task import PlagiarismCheckTask, PlagiarismTaskStatus
 from app.models.llm_config import UserLLMConfig
+from app.models.grading import GradingRule
 from app.core.file_processor.processor import FileProcessor
 from app.core.similarity.service import SimilarityService
 from app.plagiarism.preprocess import DocumentParser
 from app.plagiarism.exceptions import PlagiarismPreprocessError
 from app.plagiarism.pipeline import run_pipeline, run_pipeline_with_meta
+from app.plagiarism.llm_only import run_llm_only_pipeline
 from app.core.llm_integration.client import LLMClient
 from app.config import settings
 from app.utils.api_key_crypto import decrypt_api_key
 from app.utils.logger import get_logger
 from concurrent.futures import ThreadPoolExecutor
+from app.core.prompt_config.loader import get_yaml_str
 
 router = APIRouter(prefix="/api/quick-check", tags=["quick-check"])
+_SCORING_YAML = Path(__file__).resolve().parent / "prompts" / "scoring.yaml"
 logger = get_logger("quick_check")
 
 # 创建线程池执行器
@@ -260,6 +267,303 @@ def _llm_body_text_for_history_path(
     return fallback_text or ""
 
 
+def _build_plagiarism_llm_client(
+    db: Session,
+    timeout_cap: Optional[int] = None,
+) -> Optional[LLMClient]:
+    try:
+        llm_config = (
+            db.query(UserLLMConfig)
+            .filter(UserLLMConfig.user_id == 1, UserLLMConfig.is_active == True)
+            .first()
+        )
+        if not llm_config:
+            return None
+        api_key = decrypt_api_key(llm_config.api_key, settings.SECRET_KEY) or llm_config.api_key
+        base_t = (
+            llm_config.timeout
+            if llm_config.timeout is not None
+            else getattr(settings, "LLM_TIMEOUT", 60)
+        )
+        timeout = int(base_t)
+        cap = timeout_cap
+        if cap is not None and int(cap) > 0:
+            timeout = min(timeout, int(cap))
+        return LLMClient(
+            api_key=api_key,
+            api_base=llm_config.api_base,
+            model=llm_config.model,
+            timeout=timeout,
+            max_retries=llm_config.max_retries,
+            request_interval_seconds=llm_config.request_interval_seconds,
+        )
+    except Exception:
+        return None
+
+
+def _validate_quick_check_file_bytes(
+    file_processor: FileProcessor,
+    file_content: bytes,
+    filename: str,
+) -> None:
+    if not filename.endswith((".doc", ".docx")):
+        raise ValueError("只支持上传.doc和.docx文件")
+    MAX_SIZE = 100 * 1024 * 1024
+    if len(file_content) > MAX_SIZE:
+        raise ValueError(f"文件大小超过{MAX_SIZE / 1024 / 1024}MB")
+    if filename.lower().endswith(".docx"):
+        is_valid, validation_error = file_processor.validate_docx_content(file_content)
+        if not is_valid:
+            raise ValueError(f"文件格式验证失败: {validation_error}")
+
+
+def _quick_check_prepare_query_text_sync(
+    file_content: bytes,
+    filename: str,
+) -> Tuple[FileProcessor, str, str, Any, str]:
+    file_processor = FileProcessor()
+    _validate_quick_check_file_bytes(file_processor, file_content, filename)
+    new_text, query_sentences, new_text_full_for_llm = parse_plagiarism_text_like_quick_check(
+        file_processor, file_content, filename
+    )
+    return file_processor, filename, new_text, query_sentences, new_text_full_for_llm
+
+
+async def _quick_check_prepare_query_text(
+    file: UploadFile,
+) -> Tuple[FileProcessor, str, str, Any, str]:
+    if not file.filename.endswith((".doc", ".docx")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="只支持上传.doc和.docx文件",
+        )
+    file_processor = FileProcessor()
+    file_content = await file.read()
+    try:
+        _validate_quick_check_file_bytes(file_processor, file_content, file.filename)
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
+
+    def _parse_upload() -> Tuple[str, Any, str]:
+        return parse_plagiarism_text_like_quick_check(
+            file_processor, file_content, file.filename
+        )
+
+    parse_timeout = getattr(settings, "FILE_PARSE_TIMEOUT", 30) or 30
+    try:
+        new_text, query_sentences, new_text_full_for_llm = await asyncio.wait_for(
+            asyncio.get_event_loop().run_in_executor(executor, _parse_upload),
+            timeout=parse_timeout,
+        )
+    except asyncio.TimeoutError:
+        raise HTTPException(
+            status_code=408, detail=f"文件解析超时（超过{parse_timeout}秒）"
+        )
+    except ValueError as e:
+        error_msg = str(e)
+        if "损坏" in error_msg or "验证失败" in error_msg or "NULL" in error_msg:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"文件格式异常，无法解析: {error_msg}",
+            )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"文件解析失败: {error_msg}",
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"文件解析失败: {str(e)}",
+        )
+    return file_processor, file.filename, new_text, query_sentences, new_text_full_for_llm
+
+
+def _unlink_plagiarism_temp(path: Optional[str]) -> None:
+    if not path:
+        return
+    try:
+        if os.path.isfile(path):
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+def _patch_plagiarism_task_row(task_id: str, **kwargs: Any) -> None:
+    db = SessionLocal()
+    try:
+        row = db.query(PlagiarismCheckTask).filter(PlagiarismCheckTask.id == task_id).first()
+        if not row:
+            return
+        for k, v in kwargs.items():
+            setattr(row, k, v)
+        db.commit()
+    finally:
+        db.close()
+
+
+def _execute_plagiarism_llm_only_background(task_id: str) -> None:
+    temp_path: Optional[str] = None
+    try:
+        db = SessionLocal()
+        try:
+            req = db.query(PlagiarismCheckTask).filter(PlagiarismCheckTask.id == task_id).first()
+            if not req:
+                return
+            temp_path = req.temp_file_path
+            max_docs = req.max_docs_param
+            exclude_doc_id = req.exclude_doc_id
+            orig_fn = req.original_filename or "upload.docx"
+            req.status = PlagiarismTaskStatus.RUNNING
+            req.progress_percent = 2
+            req.progress_message = "任务已开始…"
+            db.commit()
+        finally:
+            db.close()
+
+        if not temp_path or not os.path.isfile(temp_path):
+            raise FileNotFoundError("临时上传文件不存在或已清理")
+
+        with open(temp_path, "rb") as f:
+            file_content = f.read()
+
+        _patch_plagiarism_task_row(task_id, progress_percent=5, progress_message="解析 Word 正文…")
+
+        try:
+            fp, fname, new_text, _qs, new_full = _quick_check_prepare_query_text_sync(
+                file_content, orig_fn
+            )
+        except ValueError as ve:
+            raise RuntimeError(str(ve)) from ve
+
+        db_hist = SessionLocal()
+        try:
+            history_docs = get_cached_history_docs(db_hist, max_docs)
+            if not history_docs:
+                payload = {
+                    "original_file": fname,
+                    "total_docs_checked": 0,
+                    "results": [],
+                    "message": "历史文档库为空，无法进行查重",
+                    "pipeline_meta": {"mode": "llm_only", "empty_library": True, "async": True},
+                }
+                _patch_plagiarism_task_row(
+                    task_id,
+                    result_json=json.dumps(payload, ensure_ascii=False),
+                    status=PlagiarismTaskStatus.COMPLETED,
+                    progress_percent=100,
+                    progress_message="完成（历史库为空）",
+                )
+                return
+
+            comparison_docs = [
+                {
+                    "doc_id": doc.id,
+                    "filename": doc.filename,
+                    "text": doc.text_content or "",
+                    "file_path": doc.file_path,
+                }
+                for doc in history_docs
+            ]
+            if exclude_doc_id is not None:
+                comparison_docs = [
+                    d for d in comparison_docs if str(d.get("doc_id")) != str(exclude_doc_id)
+                ]
+            if not comparison_docs:
+                payload = {
+                    "original_file": fname,
+                    "total_docs_checked": 0,
+                    "results": [],
+                    "message": "排除自身后无可比对历史文档",
+                    "pipeline_meta": {"mode": "llm_only", "no_candidates": True, "async": True},
+                }
+                _patch_plagiarism_task_row(
+                    task_id,
+                    result_json=json.dumps(payload, ensure_ascii=False),
+                    status=PlagiarismTaskStatus.COMPLETED,
+                    progress_percent=100,
+                    progress_message="完成（无可比对文档）",
+                )
+                return
+
+            llm_doc_texts_full: Dict[str, str] = {
+                str(d.get("doc_id", "")): _llm_body_text_for_history_path(
+                    fp, d.get("file_path"), d.get("text") or ""
+                )
+                for d in comparison_docs
+            }
+            cap = getattr(settings, "PLAGIARISM_LLM_ONLY_TIMEOUT_SECONDS", None)
+            llm_client = _build_plagiarism_llm_client(db_hist, timeout_cap=cap)
+            if llm_client is None:
+                raise RuntimeError("未配置可用的大模型（请启用 user_id=1 的 LLM 配置）")
+        finally:
+            db_hist.close()
+
+        def on_progress(cur: int, total: int, msg: str) -> None:
+            if total <= 0:
+                pct = 18
+            else:
+                pct = 18 + int(72 * cur / total)
+            pct = min(98, max(10, pct))
+            _patch_plagiarism_task_row(
+                task_id,
+                progress_percent=pct,
+                progress_current=cur,
+                progress_total=total,
+                progress_message=msg,
+            )
+
+        _patch_plagiarism_task_row(
+            task_id, progress_percent=15, progress_message="加载比对列表，准备调用大模型…"
+        )
+
+        results, meta = run_llm_only_pipeline(
+            new_text,
+            comparison_docs,
+            llm_client,
+            llm_query_text_full=new_full,
+            llm_doc_texts_full=llm_doc_texts_full,
+            progress_callback=on_progress,
+        )
+        meta = dict(meta)
+        meta["async"] = True
+        payload = {
+            "original_file": fname,
+            "total_docs_checked": len(results),
+            "results": results,
+            "pipeline_meta": meta,
+        }
+        _patch_plagiarism_task_row(
+            task_id,
+            result_json=json.dumps(payload, ensure_ascii=False),
+            status=PlagiarismTaskStatus.COMPLETED,
+            progress_percent=100,
+            progress_message="完成",
+            progress_current=len(results),
+            progress_total=max(len(results), 1),
+        )
+    except Exception as e:
+        logger.exception("plagiarism async task %s failed", task_id)
+        _patch_plagiarism_task_row(
+            task_id,
+            status=PlagiarismTaskStatus.FAILED,
+            error_message=str(e) or "任务失败",
+            progress_message=(str(e) or "任务失败")[:500],
+        )
+    finally:
+        _unlink_plagiarism_temp(temp_path)
+        dbc = SessionLocal()
+        try:
+            row = dbc.query(PlagiarismCheckTask).filter(PlagiarismCheckTask.id == task_id).first()
+            if row:
+                row.temp_file_path = None
+                dbc.commit()
+        finally:
+            dbc.close()
+
+
 @router.post("/similarity")
 async def quick_check_similarity(
     file: UploadFile = File(...),
@@ -272,63 +576,9 @@ async def quick_check_similarity(
 ):
     """快速查重：与历史文档库对比，max_docs 为 None 时与全部历史文档对比"""
     total_start_time = time.time()
-    # 验证文件
-    if not file.filename.endswith((".doc", ".docx")):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="只支持上传.doc和.docx文件"
-        )
-    
-    file_processor = FileProcessor()
-    file_content = await file.read()
-    file_size = len(file_content)
-
-    # 验证文件大小（100MB限制）
-    MAX_SIZE = 100 * 1024 * 1024  # 100MB
-    if file_size > MAX_SIZE:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"文件大小超过{MAX_SIZE / 1024 / 1024}MB"
-        )
-    
-    # 验证文件内容
-    if file.filename.lower().endswith(".docx"):
-        is_valid, validation_error = file_processor.validate_docx_content(file_content)
-        if not is_valid:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"文件格式验证失败: {validation_error}"
-            )
-
-    def _parse_upload() -> Tuple[str, Any, str]:
-        return parse_plagiarism_text_like_quick_check(
-            file_processor, file_content, file.filename
-        )
-    parse_timeout = getattr(settings, "FILE_PARSE_TIMEOUT", 30) or 30
-    try:
-        new_text, query_sentences, new_text_full_for_llm = await asyncio.wait_for(
-            asyncio.get_event_loop().run_in_executor(executor, _parse_upload),
-            timeout=parse_timeout,
-        )
-    except asyncio.TimeoutError:
-        raise HTTPException(status_code=408, detail=f"文件解析超时（超过{parse_timeout}秒）")
-    except ValueError as e:
-        error_msg = str(e)
-        if "损坏" in error_msg or "验证失败" in error_msg or "NULL" in error_msg:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"文件格式异常，无法解析: {error_msg}"
-            )
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"文件解析失败: {error_msg}"
-            )
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"文件解析失败: {str(e)}"
-        )
+    file_processor, _, new_text, query_sentences, new_text_full_for_llm = (
+        await _quick_check_prepare_query_text(file)
+    )
     
     # 获取历史文档，max_docs 为 None 时获取全部
     if max_docs is not None and (max_docs < 1 or max_docs > 10000):
@@ -377,25 +627,7 @@ async def quick_check_similarity(
         for d in comparison_docs
     }
 
-    # 构造用于第五层语义终审的 LLMClient：优先使用当前项目的用户大模型配置；若没有则不启用第五层
-    llm_client_for_plagiarism: Optional[LLMClient] = None
-    try:
-        llm_config = db.query(UserLLMConfig).filter(
-            UserLLMConfig.user_id == 1,
-            UserLLMConfig.is_active == True
-        ).first()
-        if llm_config:
-            api_key = decrypt_api_key(llm_config.api_key, settings.SECRET_KEY) or llm_config.api_key
-            llm_client_for_plagiarism = LLMClient(
-                api_key=api_key,
-                api_base=llm_config.api_base,
-                model=llm_config.model,
-                timeout=llm_config.timeout,
-                max_retries=llm_config.max_retries,
-                request_interval_seconds=llm_config.request_interval_seconds,
-            )
-    except Exception:
-        llm_client_for_plagiarism = None
+    llm_client_for_plagiarism = _build_plagiarism_llm_client(db)
 
     loop = asyncio.get_event_loop()
 
@@ -471,6 +703,217 @@ async def quick_check_similarity(
     }
 
 
+@router.post("/similarity-llm-only")
+async def quick_check_similarity_llm_only(
+    file: UploadFile = File(...),
+    max_docs: Optional[int] = Form(None),
+    exclude_doc_id: Optional[int] = Form(None),
+    db: Session = Depends(get_db),
+):
+    """
+    快速查重（纯大模型路径）：仅调用 LLM 逐篇对比，不经过指纹/向量/重排。
+    受 PLAGIARISM_LLM_ONLY_* 配置约束（篇数上限、截断长度、并发等）。
+    """
+    if not getattr(settings, "PLAGIARISM_LLM_ONLY_ENABLED", True):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="纯大模型查重已在服务端关闭（PLAGIARISM_LLM_ONLY_ENABLED=false）",
+        )
+    total_start_time = time.time()
+    file_processor, fname, new_text, _query_sentences, new_text_full_for_llm = (
+        await _quick_check_prepare_query_text(file)
+    )
+
+    if max_docs is not None and (max_docs < 1 or max_docs > 10000):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="对比文档数量需在 1-10000 之间",
+        )
+    history_docs = get_cached_history_docs(db, max_docs)
+    if not history_docs:
+        return {
+            "original_file": fname,
+            "total_docs_checked": 0,
+            "results": [],
+            "message": "历史文档库为空，无法进行查重",
+            "pipeline_meta": {"mode": "llm_only", "empty_library": True},
+        }
+
+    comparison_docs = [
+        {
+            "doc_id": doc.id,
+            "filename": doc.filename,
+            "text": doc.text_content or "",
+            "file_path": doc.file_path,
+        }
+        for doc in history_docs
+    ]
+    if exclude_doc_id is not None:
+        comparison_docs = [
+            d for d in comparison_docs if str(d.get("doc_id")) != str(exclude_doc_id)
+        ]
+    if not comparison_docs:
+        return {
+            "original_file": fname,
+            "total_docs_checked": 0,
+            "results": [],
+            "message": "排除自身后无可比对历史文档",
+            "pipeline_meta": {"mode": "llm_only", "no_candidates": True},
+        }
+
+    llm_doc_texts_full: Dict[str, str] = {
+        str(d.get("doc_id", "")): _llm_body_text_for_history_path(
+            file_processor, d.get("file_path"), d.get("text") or ""
+        )
+        for d in comparison_docs
+    }
+
+    cap = getattr(settings, "PLAGIARISM_LLM_ONLY_TIMEOUT_SECONDS", None)
+    llm_client = _build_plagiarism_llm_client(db, timeout_cap=cap)
+    if llm_client is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="未配置可用的大模型（请在系统中启用 user_id=1 的 LLM 配置）",
+        )
+
+    try:
+        logger.info(
+            "纯大模型查重: max_docs=%s, exclude=%s, comparisons_cap=%s",
+            max_docs,
+            exclude_doc_id,
+            getattr(settings, "PLAGIARISM_LLM_ONLY_MAX_COMPARISONS", 10),
+        )
+    except Exception:
+        pass
+
+    loop = asyncio.get_event_loop()
+
+    def _run():
+        return run_llm_only_pipeline(
+            new_text,
+            comparison_docs,
+            llm_client,
+            llm_query_text_full=new_text_full_for_llm,
+            llm_doc_texts_full=llm_doc_texts_full,
+        )
+
+    results, pipeline_meta = await loop.run_in_executor(executor, _run)
+    total_time = time.time() - total_start_time
+    pipeline_meta["wall_clock_seconds"] = round(total_time, 3)
+    logger.info(
+        "纯大模型查重完成 - 文件: %s, 返回条数: %s, 耗时: %.3fs",
+        fname,
+        len(results),
+        total_time,
+    )
+    return {
+        "original_file": fname,
+        "total_docs_checked": len(results),
+        "results": results,
+        "pipeline_meta": pipeline_meta,
+    }
+
+
+@router.post("/similarity-llm-only/async")
+async def quick_check_similarity_llm_only_async(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    max_docs: Optional[int] = Form(None),
+    exclude_doc_id: Optional[int] = Form(None),
+    db: Session = Depends(get_db),
+):
+    """
+    提交纯大模型查重异步任务：立即返回 task_id，客户端轮询 GET /api/quick-check/task/{task_id}。
+    上传文件暂存磁盘，任务结束后删除。
+    """
+    if not getattr(settings, "PLAGIARISM_LLM_ONLY_ENABLED", True):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="纯大模型查重已在服务端关闭（PLAGIARISM_LLM_ONLY_ENABLED=false）",
+        )
+    if not file.filename or not file.filename.endswith((".doc", ".docx")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="只支持上传.doc和.docx文件",
+        )
+
+    file_content = await file.read()
+    fp0 = FileProcessor()
+    try:
+        _validate_quick_check_file_bytes(fp0, file_content, file.filename)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+
+    if max_docs is not None and (max_docs < 1 or max_docs > 10000):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="对比文档数量需在 1-10000 之间",
+        )
+
+    cap = getattr(settings, "PLAGIARISM_LLM_ONLY_TIMEOUT_SECONDS", None)
+    if _build_plagiarism_llm_client(db, timeout_cap=cap) is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="未配置可用的大模型（请在系统中启用 user_id=1 的 LLM 配置）",
+        )
+
+    task_id = str(uuid.uuid4())
+    store_dir = Path(settings.UPLOAD_DIR) / "plagiarism_async"
+    store_dir.mkdir(parents=True, exist_ok=True)
+    ext = Path(file.filename).suffix
+    if ext.lower() not in (".doc", ".docx"):
+        ext = ".docx"
+    dest = store_dir / f"{task_id}{ext}"
+    dest.write_bytes(file_content)
+
+    row = PlagiarismCheckTask(
+        id=task_id,
+        mode="llm_only",
+        status=PlagiarismTaskStatus.PENDING,
+        progress_percent=0,
+        progress_message="排队中…",
+        temp_file_path=str(dest.resolve()),
+        original_filename=file.filename,
+        max_docs_param=max_docs,
+        exclude_doc_id=exclude_doc_id,
+    )
+    db.add(row)
+    db.commit()
+
+    background_tasks.add_task(_execute_plagiarism_llm_only_background, task_id)
+    return {
+        "task_id": task_id,
+        "status": "pending",
+        "poll_url": f"/api/quick-check/task/{task_id}",
+    }
+
+
+@router.get("/task/{task_id}")
+async def get_plagiarism_check_task(task_id: str, db: Session = Depends(get_db)):
+    row = db.query(PlagiarismCheckTask).filter(PlagiarismCheckTask.id == task_id).first()
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
+    st = row.status
+    status_str = st.value if isinstance(st, PlagiarismTaskStatus) else str(st)
+    out: Dict[str, Any] = {
+        "task_id": row.id,
+        "mode": row.mode,
+        "status": status_str,
+        "progress_percent": row.progress_percent or 0,
+        "progress_current": row.progress_current,
+        "progress_total": row.progress_total,
+        "progress_message": row.progress_message,
+        "error": row.error_message,
+        "result": None,
+    }
+    if row.status == PlagiarismTaskStatus.COMPLETED and row.result_json:
+        try:
+            out["result"] = json.loads(row.result_json)
+        except json.JSONDecodeError:
+            out["result"] = None
+    return out
+
+
 @router.post("/similarity-batch")
 async def quick_check_similarity_batch(
     files: List[UploadFile] = File(...),
@@ -527,6 +970,12 @@ async def quick_check_similarity_batch(
             safe_filename = os.path.basename(file.filename)
             file.filename = safe_filename  # 更新文件名
 
+            # Office 临时文件（~$ 开头）无需处理，通常为 0 字节或不可转换
+            if safe_filename.startswith("~$"):
+                logger.debug(f"跳过Office临时文件: {safe_filename}")
+                failed_files.append({"filename": safe_filename, "reason": "Office临时文件(~$)，已跳过"})
+                continue
+
             if not file.filename.endswith((".doc", ".docx")):
                 logger.debug(f"跳过文件 {file.filename}（不是Word文档）")
                 failed_files.append({"filename": safe_filename, "reason": "不是Word文档格式"})
@@ -553,34 +1002,35 @@ async def quick_check_similarity_batch(
                 
                 # 解析文档内容
                 try:
-                    if file.filename.lower().endswith((".doc", ".docx")):
-                        # 对于 .docx 文件进行内容验证
-                        if file.filename.lower().endswith(".docx"):
-                            is_valid, validation_error = file_processor.validate_docx_content(file_content)
-                            if not is_valid:
-                                logger.warning(f"文件 {file.filename} 验证失败: {validation_error}，跳过")
-                                failed_files.append({"filename": safe_filename, "reason": f"文件格式验证失败: {validation_error}"})
-                                continue
+                    loop = asyncio.get_event_loop()
 
-                        # DOC转换需要顺序执行，避免LibreOffice并发冲突
-                        # 检查是否为DOC文件，如果是则顺序执行转换避免并发冲突
-                        if file.filename.lower().endswith('.doc'):
-                            # DOC文件需要顺序执行，使用锁
-                            async with doc_conversion_lock:
-                                text = await asyncio.get_event_loop().run_in_executor(
-                                    executor, file_processor.parse_file_content, file_content, file.filename, 1
-                                )
-                        else:
-                            # DOCX文件可以并发执行
-                            text = await asyncio.get_event_loop().run_in_executor(
-                                executor, file_processor.parse_file_content, file_content, file.filename, 1
-                            )
+                    # 与单文件快检保持一致：优先裁切正文（评阅人签字+标题匹配），失败则第1页起全文。
+                    # batch pipeline 只需要相似度文本（返回值第0项），sentences_full 暂不使用。
+                    def _parse_one():
+                        text_for_similarity, _, _ = parse_plagiarism_text_like_quick_check(
+                            file_processor, file_content, file.filename
+                        )
+                        return text_for_similarity
+
+                    if file.filename.lower().endswith(".docx"):
+                        # 对于 .docx 文件进行内容验证（避免 python-docx 解析报错）
+                        is_valid, validation_error = file_processor.validate_docx_content(file_content)
+                        if not is_valid:
+                            logger.warning(f"文件 {file.filename} 验证失败: {validation_error}，跳过")
+                            failed_files.append({"filename": safe_filename, "reason": f"文件格式验证失败: {validation_error}"})
+                            continue
+
+                        text_for_similarity = await loop.run_in_executor(executor, _parse_one)
+                    elif file.filename.lower().endswith(".doc"):
+                        # DOC转换需要顺序执行，避免 LibreOffice 并发冲突
+                        async with doc_conversion_lock:
+                            text_for_similarity = await loop.run_in_executor(executor, _parse_one)
                     else:
                         continue  # Skip unsupported file formats
 
-                    if text and text.strip():
-                        file_texts[file.filename] = text
-                        logger.debug(f"文件 {file.filename} 解析成功，文本长度: {len(text)}")
+                    if text_for_similarity and text_for_similarity.strip():
+                        file_texts[file.filename] = text_for_similarity
+                        logger.debug(f"文件 {file.filename} 解析成功，文本长度: {len(text_for_similarity)}")
                     else:
                         logger.warning(f"文件 {file.filename} 解析后内容为空，跳过")
                         failed_files.append({"filename": safe_filename, "reason": "解析后内容为空"})
@@ -627,24 +1077,7 @@ async def quick_check_similarity_batch(
         current_comparison = 0
         file_list = list(file_texts.items())
 
-        llm_client_for_plagiarism = None
-        try:
-            llm_config = db.query(UserLLMConfig).filter(
-                UserLLMConfig.user_id == 1,
-                UserLLMConfig.is_active == True
-            ).first()
-            if llm_config:
-                api_key = decrypt_api_key(llm_config.api_key, settings.SECRET_KEY) or llm_config.api_key
-                llm_client_for_plagiarism = LLMClient(
-                    api_key=api_key,
-                    api_base=llm_config.api_base,
-                    model=llm_config.model,
-                    timeout=llm_config.timeout,
-                    max_retries=llm_config.max_retries,
-                    request_interval_seconds=llm_config.request_interval_seconds,
-                )
-        except Exception:
-            pass
+        llm_client_for_plagiarism = _build_plagiarism_llm_client(db)
 
         for idx in range(len(file_list)):
             filename, text = file_list[idx]
@@ -740,9 +1173,11 @@ async def quick_check_similarity_batch(
 @router.post("/score")
 async def quick_check_score(
     file: UploadFile = File(...),
+    use_grading_rules: bool = Form(False),
+    course_name: Optional[str] = Form(None),
     db: Session = Depends(get_db)
 ):
-    """快速评分：使用默认评分标准"""
+    """快速评分：默认量表或按课程规则评分"""
     # 验证文件
     if not file.filename.endswith((".doc", ".docx")):
         raise HTTPException(
@@ -795,7 +1230,7 @@ async def quick_check_score(
             detail=f"文件解析失败: {str(e)}"
         )
     
-    # 使用默认评分标准
+    # 使用默认评分标准（可被 use_grading_rules 覆盖）
     default_criteria = """
     指标体系 	 最高分值 	 评分标准 
     专业术语列表 	 10 	 一个1分； 
@@ -824,29 +1259,39 @@ async def quick_check_score(
     else:
         llm_client = LLMClient()
     
+    criteria_text = default_criteria
+    scoring_mode = "default_criteria"
+    if use_grading_rules:
+        query = db.query(GradingRule).filter(GradingRule.is_active == True)
+        if course_name:
+            query = query.filter(GradingRule.course_name == course_name)
+        rules = query.order_by(GradingRule.priority.desc()).all()
+        if not rules:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="未找到可用评分规则，请先创建并启用规则，或取消 use_grading_rules"
+            )
+        lines = []
+        for idx, rule in enumerate(rules, start=1):
+            lines.append(
+                f"{idx}. 章节: {rule.section_type}；满分: {rule.max_score}；说明: {rule.description or '无'}"
+            )
+            lines.append(f"   检查要求: {rule.prompt_template}")
+        criteria_text = "\n".join(lines)
+        scoring_mode = "grading_rules"
+
     text_preview = text[:8000]
-    prompt = f"""
-    请你作为一名专业的论文评分专家，根据以下评分标准对提供的论文进行评分：
-    
-    评分标准：
-    {default_criteria}
-    
-    论文内容：
-    {text_preview}
-    
-    请按照以下格式输出评分结果：
-    1. 总得分：[0-100之间的数字]
-    2. 评分理由：详细说明论文的优点和不足之处，每个要点都要有具体的依据，严格按照评分标准的每个指标进行评分
-    3. 改进建议：针对论文的不足提出具体的改进建议
-    
-    请确保评分客观公正，理由充分，建议具体可行，严格按照评分标准进行评分。
-    """
-    
+    prompt = get_yaml_str(_SCORING_YAML, "quick_check_user").format(
+        scoring_mode=scoring_mode,
+        criteria_text=criteria_text,
+        text_preview=text_preview,
+    )
+
     try:
         # 调用LLM进行评分
         system_message = {
             "role": "system",
-            "content": "你是一名专业的文档评分专家，擅长根据给定标准对文档进行客观公正的评分。"
+            "content": get_yaml_str(_SCORING_YAML, "system"),
         }
         user_message = {
             "role": "user",
@@ -864,6 +1309,8 @@ async def quick_check_score(
         
         return {
             "original_file": file.filename,
+            "scoring_mode": scoring_mode,
+            "course_name": course_name,
             "score_result": {
                 "score": score,
                 "detailed_reasoning": content,

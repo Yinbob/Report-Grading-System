@@ -36,11 +36,12 @@ const RuleConfig = () => {
 
   const handleSubmit = async (values) => {
     try {
+      const payload = { ...values, weight: 1.0 }
       if (editingRule) {
-        await api.put(`/grading-rules/${editingRule.id}`, values)
+        await api.put(`/grading-rules/${editingRule.id}`, payload)
         message.success('更新成功')
       } else {
-        await api.post('/grading-rules', values)
+        await api.post('/grading-rules', payload)
         message.success('创建成功')
       }
       handleModalCancel()
@@ -241,12 +242,6 @@ const RuleConfig = () => {
       render: (value) => <Tag color="blue">{value}</Tag>
     },
     {
-      title: '权重',
-      dataIndex: 'weight',
-      key: 'weight',
-      render: (value) => <Tag>{value}</Tag>
-    },
-    {
       title: '启用状态',
       dataIndex: 'is_active',
       key: 'is_active',
@@ -372,13 +367,6 @@ const RuleConfig = () => {
             <InputNumber min={0} max={100} style={{ width: '100%' }} />
           </Form.Item>
           <Form.Item
-            name="weight"
-            label="权重"
-            initialValue={1.0}
-          >
-            <InputNumber min={0} step={0.1} style={{ width: '100%' }} />
-          </Form.Item>
-          <Form.Item
             name="priority"
             label="优先级"
             initialValue={0}
@@ -483,7 +471,10 @@ const RuleConfig = () => {
                 formData.append('file', file)
                 
                 const response = await api.post('/grading-rules/extract-from-file', formData, {
-                  headers: { 'Content-Type': 'multipart/form-data' }
+                  headers: { 'Content-Type': 'multipart/form-data' },
+                  // 规则提取包含一次（可能较慢的）LLM 调用与解析过程；
+                  // 默认 axios timeout=60000ms 容易在重试/复杂文档场景下超时。
+                  timeout: 300000,
                 })
                 
                 if (response.data.success) {
@@ -495,7 +486,6 @@ const RuleConfig = () => {
                       name: firstRule.name,
                       section_type: firstRule.section_type,
                       max_score: firstRule.max_score,
-                      weight: firstRule.weight,
                       description: firstRule.description,
                       prompt_template: firstRule.prompt_template,
                       course_name: response.data.course_name || firstRule.course_name
@@ -547,7 +537,6 @@ const RuleConfig = () => {
                     name: rule.name,
                     section_type: rule.section_type,
                     max_score: rule.max_score,
-                    weight: rule.weight,
                     description: rule.description,
                     prompt_template: rule.prompt_template,
                     course_name: rule.course_name
@@ -573,9 +562,6 @@ const RuleConfig = () => {
                   </Descriptions.Item>
                   <Descriptions.Item label="满分">
                     {extractedRules[selectedRuleIndex].max_score}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="权重">
-                    {extractedRules[selectedRuleIndex].weight}
                   </Descriptions.Item>
                   {extractedRules[selectedRuleIndex].description && (
                     <Descriptions.Item label="描述">
@@ -619,7 +605,6 @@ const RuleConfig = () => {
                       name: rule.name,
                       section_type: rule.section_type,
                       max_score: rule.max_score,
-                      weight: rule.weight,
                       description: rule.description,
                       prompt_template: rule.prompt_template,
                       course_name: rule.course_name
@@ -642,7 +627,7 @@ const RuleConfig = () => {
                       
                       for (const rule of extractedRules) {
                         try {
-                          await api.post('/grading-rules', rule)
+                          await api.post('/grading-rules', { ...rule, weight: 1.0 })
                           successCount++
                         } catch (error) {
                           console.error('创建规则失败:', error)

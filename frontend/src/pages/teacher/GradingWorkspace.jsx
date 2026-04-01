@@ -3,9 +3,75 @@ import { useParams, useNavigate } from 'react-router-dom'
 import { Card, Row, Col, Form, InputNumber, Input, Button, Collapse, message, Space, Tag, Descriptions, Modal, Table, Alert, Progress, Divider } from 'antd'
 import { ArrowLeftOutlined, CheckOutlined, CloseOutlined, EditOutlined, ReloadOutlined, FileSearchOutlined, FileTextOutlined } from '@ant-design/icons'
 import api, { getErrorMessage } from '../../services/api'
+import { ruleDisplayLabel } from '../../utils/gradingRuleDisplay'
 
 const { Panel } = Collapse
 const { TextArea } = Input
+
+/** 教师评语输入框初始值：优先 teacher_comment；若仅有 AI 建议则留空 */
+function initialTeacherCommentField(scoreInfo) {
+  if (!scoreInfo || typeof scoreInfo !== 'object') return ''
+  if (scoreInfo.teacher_comment != null && String(scoreInfo.teacher_comment).trim() !== '') {
+    return scoreInfo.teacher_comment
+  }
+  if (scoreInfo.ai_suggestion != null && String(scoreInfo.ai_suggestion).trim() !== '') return ''
+  return ''
+}
+
+/** 只读展示的 AI 改进建议（兼容旧数据仅含 comment） */
+function aiSuggestionForDisplay(scoreInfo) {
+  if (!scoreInfo || typeof scoreInfo !== 'object') return ''
+  if (scoreInfo.ai_suggestion) return scoreInfo.ai_suggestion
+  return scoreInfo.comment || ''
+}
+
+function sumWeightedScoresFromRules(values, rules) {
+  if (!rules || !rules.length) return 0
+  let total = 0
+  rules.forEach(rule => {
+    const st = rule.section_type
+    const score = parseFloat(values[`score_${st}`]) || 0
+    total += score
+  })
+  return total
+}
+
+/** AI 折叠面板标题：教师表单分数优先，不因 grading_failed 强制显示 0（与后端 merge 一致） */
+function AISectionPanelHeader({ form, sectionType, sectionName, maxScore, gradingFailed, deduction }) {
+  const watched = Form.useWatch(`score_${sectionType}`, form)
+  const ded = deduction || 0
+  let score
+  if (watched !== undefined && watched !== null && !Number.isNaN(Number(watched))) {
+    score = Math.max(0, Math.min(Number(watched), maxScore))
+  } else if (gradingFailed) {
+    score = 0
+  } else {
+    score = Math.max(0, maxScore - ded)
+  }
+  const showFailedTag = gradingFailed && (watched === undefined || watched === null || Number(watched) === 0)
+  const tagColor = showFailedTag
+    ? 'red'
+    : score >= maxScore * 0.8
+      ? 'green'
+      : score >= maxScore * 0.6
+        ? 'orange'
+        : 'red'
+  const dispDeduction = maxScore - score
+  return (
+    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+      <span>{sectionName}</span>
+      <Space>
+        <Tag color={tagColor}>
+          得分: {score.toFixed(1)} / {maxScore}
+        </Tag>
+        {showFailedTag && <Tag color="red">批改失败</Tag>}
+        <span style={{ color: '#999', fontSize: '12px' }}>
+          扣{dispDeduction.toFixed(1)}分
+        </span>
+      </Space>
+    </div>
+  )
+}
 
 const GradingWorkspace = () => {
   const { id, documentId, batchResultId } = useParams()
@@ -28,7 +94,8 @@ const GradingWorkspace = () => {
   const [pollingInterval, setPollingInterval] = useState(null)
   const [gradingCompletedShown, setGradingCompletedShown] = useState(false) // 防止重复显示批改完成消息
   const [gradingRules, setGradingRules] = useState([]) // 动态评分规则
-  const [totalScore, setTotalScore] = useState(0) // 总分
+  const [totalScore, setTotalScore] = useState(0) // 各章得分之和
+  const [manualScoresCache, setManualScoresCache] = useState({}) // 用于展示 AI 建议与字段拆分
   const isDocumentMode = !!documentId // 是否为文档模式
   const isBatchResultMode = !!batchResultId // 是否为批量批改结果模式
 
@@ -100,8 +167,7 @@ const GradingWorkspace = () => {
       const resultRes = await api.get(`/grading/batch-results/${batchResultId}`)
       setBatchResult(resultRes.data)
       
-      // 加载评分规则
-      await loadGradingRules()
+      const rulesLoaded = await loadGradingRules()
       
       // 解析AI分析结果
       let aiAnalysis = null
@@ -130,23 +196,26 @@ const GradingWorkspace = () => {
       if (resultRes.data.manual_scores_json) {
         try {
           const manualScores = JSON.parse(resultRes.data.manual_scores_json)
+          setManualScoresCache(manualScores)
           Object.keys(manualScores).forEach(sectionType => {
             const scoreData = manualScores[sectionType]
             initialValues[`score_${sectionType}`] = scoreData.score || 0
-            initialValues[`comment_${sectionType}`] = scoreData.comment || ''
+            initialValues[`comment_${sectionType}`] = initialTeacherCommentField(scoreData)
           })
         } catch (e) {
           console.error('解析手动评分结果失败:', e)
         }
       } else if (aiAnalysis && aiAnalysis.sections) {
-        // 如果没有手动评分，使用AI建议
-        gradingRules.forEach(rule => {
+        setManualScoresCache({})
+        const rules = Array.isArray(rulesLoaded) ? rulesLoaded : []
+        rules.forEach(rule => {
           const sectionType = rule.section_type
           if (aiAnalysis.sections[sectionType]) {
             const section = aiAnalysis.sections[sectionType]
             const maxScore = rule.max_score || 10
             const deduction = section.score_deduction || 0
-            initialValues[`score_${sectionType}`] = Math.max(0, maxScore - deduction)
+            const failed = !!section.grading_failed
+            initialValues[`score_${sectionType}`] = failed ? 0 : Math.max(0, maxScore - deduction)
             initialValues[`comment_${sectionType}`] = section.suggestion || ''
           }
         })
@@ -158,16 +227,9 @@ const GradingWorkspace = () => {
       setTimeout(() => {
         form.setFieldsValue(initialValues)
 
-        // 计算初始总分
-        if (gradingRules.length > 0) {
-          let total = 0
-          gradingRules.forEach(rule => {
-            const sectionType = rule.section_type
-            const scoreKey = `score_${sectionType}`
-            const score = parseFloat(initialValues[scoreKey]) || 0
-            total += score
-          })
-          setTotalScore(total)
+        const rules = Array.isArray(rulesLoaded) ? rulesLoaded : []
+        if (rules.length > 0) {
+          setTotalScore(sumWeightedScoresFromRules(initialValues, rules))
         }
       }, 100)
       
@@ -234,8 +296,7 @@ const GradingWorkspace = () => {
       const docRes = await api.get(`/files/teacher/${documentId}`)
       setDocument(docRes.data)
       
-      // 加载评分规则
-      await loadGradingRules()
+      const rulesLoaded = await loadGradingRules()
       
       // 加载批改结果
       try {
@@ -254,14 +315,14 @@ const GradingWorkspace = () => {
           Object.keys(scores).forEach(sectionType => {
             const scoreInfo = scores[sectionType]
             initialValues[`score_${sectionType}`] = scoreInfo.score || 0
-            initialValues[`comment_${sectionType}`] = scoreInfo.comment || scoreInfo.suggestion || ''
+            initialValues[`comment_${sectionType}`] = initialTeacherCommentField(scoreInfo) || scoreInfo.suggestion || ''
           })
+          setManualScoresCache(scores)
           
           initialValues.overall_comment = gradingResult.improvement_suggestions || ''
           form.setFieldsValue(initialValues)
           
-          // 计算总分
-          const total = Object.values(scores).reduce((sum, s) => sum + (s.score || 0), 0)
+          const total = sumWeightedScoresFromRules(initialValues, rulesLoaded || gradingRules || [])
           setTotalScore(total)
         }
       } catch (error) {
@@ -400,10 +461,11 @@ const GradingWorkspace = () => {
         if (result.manual_scores_json) {
           try {
             const manualScores = JSON.parse(result.manual_scores_json)
+            setManualScoresCache(manualScores)
             Object.keys(manualScores).forEach(sectionType => {
               const scoreInfo = manualScores[sectionType]
               initialValues[`score_${sectionType}`] = scoreInfo.score || 0
-              initialValues[`comment_${sectionType}`] = scoreInfo.comment || ''
+              initialValues[`comment_${sectionType}`] = initialTeacherCommentField(scoreInfo)
             })
           } catch (e) {
             console.error('解析manual_scores_json失败:', e)
@@ -411,15 +473,34 @@ const GradingWorkspace = () => {
         }
         
         initialValues.overall_comment = result.overall_comment || ''
+        // 仅有自动批改、尚无教师 manual_scores 时，从 AI 填初始分（批改失败节为 0）
+        if (!result.manual_scores_json && result.ai_analysis_json) {
+          try {
+            const aiFromDb = JSON.parse(result.ai_analysis_json)
+            const sections = aiFromDb.sections || {}
+            Object.keys(sections).forEach(sectionType => {
+              if (initialValues[`score_${sectionType}`] !== undefined) return
+              const section = sections[sectionType]
+              const maxScore = section.max_score || 10
+              const deduction = section.score_deduction || 0
+              const failed = !!section.grading_failed
+              initialValues[`score_${sectionType}`] = failed ? 0 : Math.max(0, maxScore - deduction)
+              initialValues[`comment_${sectionType}`] = section.suggestion || ''
+            })
+          } catch (e) {
+            console.error('解析 ai_analysis_json 失败:', e)
+          }
+        }
       } else if (aiRes && aiRes.data) {
-        // 使用AI建议设置初始值
+        // 使用AI建议设置初始值（无 grading_result 记录时）
         const aiAnalysis = aiRes.data.ai_analysis
         if (aiAnalysis && aiAnalysis.sections) {
           Object.keys(aiAnalysis.sections).forEach(sectionType => {
             const section = aiAnalysis.sections[sectionType]
-            const maxScore = 10
+            const maxScore = section.max_score || 10
             const deduction = section.score_deduction || 0
-            initialValues[`score_${sectionType}`] = Math.max(0, maxScore - deduction)
+            const failed = !!section.grading_failed
+            initialValues[`score_${sectionType}`] = failed ? 0 : Math.max(0, maxScore - deduction)
             initialValues[`comment_${sectionType}`] = section.suggestion || ''
           })
         }
@@ -429,15 +510,9 @@ const GradingWorkspace = () => {
       
       // 计算初始总分（延迟执行，确保规则已加载）
       setTimeout(() => {
+        const vals = form.getFieldsValue()
         if (gradingRules.length > 0) {
-          let total = 0
-          gradingRules.forEach(rule => {
-            const sectionType = rule.section_type
-            const scoreKey = `score_${sectionType}`
-            const score = parseFloat(form.getFieldValue(scoreKey)) || 0
-            total += score
-          })
-          setTotalScore(total)
+          setTotalScore(sumWeightedScoresFromRules(vals, gradingRules))
         }
       }, 100)
       
@@ -577,7 +652,9 @@ const GradingWorkspace = () => {
             score: parseFloat(values[scoreKey]) || 0,
             max_score: rule.max_score || 10.0,
             comment: values[commentKey] || '',
-            rule_id: rule.id
+            teacher_comment: values[commentKey] || '',
+            rule_id: rule.id,
+            weight: 1.0
           }
         }
       })
@@ -598,8 +675,13 @@ const GradingWorkspace = () => {
         // 重新加载数据以显示最新结果
         await loadBatchResultData()
       } else if (isDocumentMode) {
-        // 文档模式：保存批改结果到文档metadata
-        const totalScore = Object.values(scores).reduce((sum, s) => sum + (s.score || 0), 0)
+        // 文档模式：保存批改结果到文档metadata（总分与后端一致：各章得分相加）
+        const totalScore = gradingRules.reduce((sum, rule) => {
+          const st = rule.section_type
+          const s = scores[st]
+          if (!s) return sum
+          return sum + (parseFloat(s.score) || 0)
+        }, 0)
         const gradingResult = {
           total_score: totalScore,
           detailed_scores: scores,
@@ -1103,28 +1185,23 @@ const GradingWorkspace = () => {
                 {Object.keys(aiResult.ai_analysis?.sections || {}).map((sectionType, index) => {
                   const section = aiResult.ai_analysis.sections[sectionType]
                   
-                  // 查找对应的规则以获取名称和满分
+                  // 标题以 section_type（章节维度）为主，避免 rule.name 批量为「评分规则」时无法区分
                   const rule = gradingRules.find(r => r.section_type === sectionType)
-                  const sectionName = rule ? (rule.name || rule.section_type) : sectionType
+                  const sectionName = ruleDisplayLabel(rule, sectionType)
                   const maxScore = section.max_score || rule?.max_score || 10
-                  
+                  const gradingFailed = !!section.grading_failed
                   const deduction = section.score_deduction || 0
-                  const score = Math.max(0, maxScore - deduction)
-                  
                   return (
                     <Panel
                       header={
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                          <span>{sectionName}</span>
-                          <Space>
-                            <Tag color={score >= maxScore * 0.8 ? 'green' : score >= maxScore * 0.6 ? 'orange' : 'red'}>
-                              得分: {score.toFixed(1)} / {maxScore}
-                            </Tag>
-                            <span style={{ color: '#999', fontSize: '12px' }}>
-                              扣{deduction.toFixed(1)}分
-                            </span>
-                          </Space>
-                        </div>
+                        <AISectionPanelHeader
+                          form={form}
+                          sectionType={sectionType}
+                          sectionName={sectionName}
+                          maxScore={maxScore}
+                          gradingFailed={gradingFailed}
+                          deduction={deduction}
+                        />
                       }
                       key={index}
                     >
@@ -1141,6 +1218,20 @@ const GradingWorkspace = () => {
                             {section.suggestion || '无'}
                           </div>
                         </div>
+                        {Array.isArray(section.details) && section.details.length > 0 && (
+                          <div style={{ marginTop: 8 }}>
+                            <strong>分项扣分：</strong>
+                            <ul style={{ marginTop: 4, paddingLeft: 20 }}>
+                              {section.details.map((d, idx) => (
+                                <li key={idx} style={{ fontSize: '12px', color: '#666' }}>
+                                  {typeof d === 'object' && d !== null
+                                    ? [d.item, d.deduction != null ? `扣${d.deduction}分` : '', d.reason].filter(Boolean).join(' — ')
+                                    : String(d)}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
                         {section.examples && section.examples.length > 0 && (
                           <div style={{ marginTop: 8 }}>
                             <strong>示例：</strong>
@@ -1177,20 +1268,12 @@ const GradingWorkspace = () => {
               onFinish={handleSubmit} 
               layout="vertical"
               onValuesChange={(changedValues, allValues) => {
-                // 计算总分
                 if (gradingRules.length > 0) {
-                  let total = 0
-                  gradingRules.forEach(rule => {
-                    const sectionType = rule.section_type
-                    const scoreKey = `score_${sectionType}`
-                    const score = parseFloat(allValues[scoreKey]) || 0
-                    total += score
-                  })
+                  const total = sumWeightedScoresFromRules(allValues, gradingRules)
                   setTotalScore(total)
-                  // 更新显示
                   const previewEl = document.getElementById('total-score-preview')
                   if (previewEl) {
-                    previewEl.textContent = total.toFixed(1)
+                    previewEl.textContent = total.toFixed(2)
                   }
                 }
               }}
@@ -1200,6 +1283,7 @@ const GradingWorkspace = () => {
                   if (!aiResult?.ai_analysis?.sections?.[sectionType]) return null
                   const section = aiResult.ai_analysis.sections[sectionType]
                   const maxScore = section.max_score || 10
+                  if (section.grading_failed) return 0
                   const deduction = section.score_deduction || 0
                   return Math.max(0, maxScore - deduction)
                 }
@@ -1217,6 +1301,8 @@ const GradingWorkspace = () => {
                     const maxScore = rule.max_score || 10.0
                     const aiScore = getAiScore(sectionType)
                     const aiComment = getAiComment(sectionType)
+                    const aiStored = aiSuggestionForDisplay(manualScoresCache[sectionType])
+                    const aiHint = aiStored || aiComment
                     
                     return (
                       <div key={rule.id} style={{ marginBottom: 16, padding: 12, border: '1px solid #f0f0f0', borderRadius: 4 }}>
@@ -1224,7 +1310,7 @@ const GradingWorkspace = () => {
                           name={`score_${sectionType}`} 
                           label={
                             <Space>
-                              <span><strong>{rule.name || sectionType}</strong> ({maxScore}分)</span>
+                              <span><strong>{ruleDisplayLabel(rule, sectionType)}</strong>（满分 {maxScore} 分）</span>
                               {aiScore !== null && (
                                 <Tag color="blue" style={{ cursor: 'pointer' }} onClick={() => {
                                   form.setFieldsValue({ [`score_${sectionType}`]: aiScore })
@@ -1237,7 +1323,7 @@ const GradingWorkspace = () => {
                               )}
                             </Space>
                           }
-                          rules={[{ required: true, message: `请输入${rule.name || sectionType}的分数` }]}
+                          rules={[{ required: true, message: `请输入${ruleDisplayLabel(rule, sectionType)}的分数` }]}
                         >
                           <InputNumber 
                             min={0} 
@@ -1248,13 +1334,20 @@ const GradingWorkspace = () => {
                           />
                         </Form.Item>
                         
+                        {aiHint ? (
+                          <div style={{ fontSize: 12, color: '#666', marginBottom: 8, padding: 8, background: '#fafafa', borderRadius: 4 }}>
+                            <strong>AI 改进建议：</strong>
+                            <span style={{ marginLeft: 6 }}>{aiHint}</span>
+                          </div>
+                        ) : null}
+                        
                         <Form.Item 
                           name={`comment_${sectionType}`} 
-                          label={`${rule.name || sectionType} - 详细评语`}
+                          label={`${ruleDisplayLabel(rule, sectionType)} - 教师评语`}
                         >
                           <TextArea 
                             rows={3} 
-                            placeholder={`请输入${rule.name || sectionType}的详细评语...`}
+                            placeholder={`教师评语（与上方 AI 建议区分）`}
                           />
                         </Form.Item>
                         
@@ -1284,10 +1377,10 @@ const GradingWorkspace = () => {
                 <Form.Item label="总分预览">
                   <div style={{ padding: '12px', backgroundColor: '#f5f5f5', borderRadius: 4 }}>
                     <div style={{ fontSize: '18px', fontWeight: 'bold', color: '#1890ff' }}>
-                      总分: {totalScore.toFixed(1)} 分
+                      总分: {totalScore.toFixed(2)} 分
                     </div>
                     <div style={{ fontSize: '12px', color: '#999', marginTop: 4 }}>
-                      （所有评分项相加）
+                      （各章节得分 × 对应权重 之和，与自动批改一致）
                     </div>
                   </div>
                 </Form.Item>

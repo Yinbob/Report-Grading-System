@@ -182,6 +182,7 @@ async def export_grades(
                             for section_name, section_data in ai_sections.items():
                                 if isinstance(section_data, dict):
                                     deduction = section_data.get('score_deduction', 0)
+                                    grading_failed_ai = bool(section_data.get('grading_failed', False))
                                     max_score = section_data.get('max_score')
                                     
                                     # 如果没有max_score，从规则中获取
@@ -219,7 +220,10 @@ async def export_grades(
                                         logger.warning(f"无法找到章节 '{section_name}' 的评分规则，使用默认满分10分")
                                         max_score = 10.0  # 获取失败时使用默认值10分
                                     
-                                    ai_score = max(0, max_score - deduction)
+                                    if grading_failed_ai:
+                                        ai_score = 0.0
+                                    else:
+                                        ai_score = max(0, max_score - deduction)
 
                                     # 映射到CSV列名
                                     csv_column = None
@@ -346,49 +350,24 @@ async def export_deduction_table(
     for batch_result in batch_results:
         try:
             ai_analysis = json.loads(batch_result.ai_analysis_json) if batch_result.ai_analysis_json else {}
-            # detailed_scores 直接在 ai_analysis 中，不是在 sections 里
-            detailed_scores = ai_analysis.get('detailed_scores', {})
+            manual_scores = None
+            if getattr(batch_result, "manual_scores_json", None):
+                try:
+                    manual_scores = json.loads(batch_result.manual_scores_json)
+                except (json.JSONDecodeError, TypeError):
+                    manual_scores = None
+            if manual_scores:
+                from app.core.grading_score import _upgrade_legacy_manual_scores
+                manual_scores = _upgrade_legacy_manual_scores(manual_scores)
 
-            # 如果 detailed_scores 为空，尝试从 sections 构建
-            if not detailed_scores:
-                sections = ai_analysis.get('sections', {})
-                for section_name, section_info in sections.items():
-                    if isinstance(section_info, dict):
-                        # 从 sections 中构建 detailed_scores
-                        # score_deduction 是扣分
-                        deduction = section_info.get('score_deduction', 0)
-                        # 从评分规则中获取真实的满分，不允许硬编码默认值
-                        max_score = rules_dict.get(section_name)
-                        
-                        # 如果rules_dict中找不到，直接查询规则（考虑通用规则）
-                        if max_score is None:
-                            rule = db.query(GradingRule).filter(
-                                GradingRule.section_type == section_name,
-                                GradingRule.course_name.is_(None),
-                                GradingRule.is_active == True
-                            ).first()
-                            
-                            # 如果还是找不到，尝试不限制course_name
-                            if not rule:
-                                rule = db.query(GradingRule).filter(
-                                    GradingRule.section_type == section_name,
-                                    GradingRule.is_active == True
-                                ).first()
-                            
-                            if rule and rule.max_score:
-                                max_score = rule.max_score
-                        
-                        if max_score is None:
-                            logger.warning(f"无法找到章节 '{section_name}' 的评分规则，使用默认满分10分")
-                            max_score = 10.0  # 获取失败时使用默认值10分
-                        score = max(0, max_score - deduction)  # 确保分数不小于0
-                        detailed_scores[section_name] = {
-                            'score': score,
-                            'max_score': max_score,
-                            'deduction': deduction,
-                            'reason': section_info.get('reason', ''),
-                            'suggestion': section_info.get('suggestion', '')
-                        }
+            from app.utils.grading_merge import merge_manual_and_ai_scores
+
+            detailed_scores, _ = merge_manual_and_ai_scores(
+                db,
+                manual_scores=manual_scores,
+                ai_analysis=ai_analysis,
+                course_name=batch_result.course_name,
+            )
 
             # 如果仍然没有 detailed_scores，尝试从数据库的评分规则构建
             if not detailed_scores:
@@ -538,57 +517,25 @@ async def export_score_table(
     for batch_result in batch_results:
         try:
             ai_analysis = json.loads(batch_result.ai_analysis_json) if batch_result.ai_analysis_json else {}
+            manual_scores = None
+            if getattr(batch_result, "manual_scores_json", None):
+                try:
+                    manual_scores = json.loads(batch_result.manual_scores_json)
+                except (json.JSONDecodeError, TypeError):
+                    manual_scores = None
+            if manual_scores:
+                from app.core.grading_score import _upgrade_legacy_manual_scores
+                manual_scores = _upgrade_legacy_manual_scores(manual_scores)
 
-            # detailed_scores 直接在根级别
-            detailed_scores = ai_analysis.get('detailed_scores', {})
+            from app.utils.grading_merge import merge_manual_and_ai_scores
 
-            # 如果 detailed_scores 为空，尝试从 sections 构建
-            if not detailed_scores:
-                sections = ai_analysis.get('sections', {})
-                for section_name, section_info in sections.items():
-                    if isinstance(section_info, dict):
-                        # 从 sections 中构建 detailed_scores
-                        # 注意：sections 中存储的是原始的LLM返回结果
-                        # score_deduction 是扣分，score 需要计算
-                        deduction = section_info.get('score_deduction', 0)
+            detailed_scores, merged_total = merge_manual_and_ai_scores(
+                db,
+                manual_scores=manual_scores,
+                ai_analysis=ai_analysis,
+                course_name=batch_result.course_name,
+            )
 
-                        # 从评分规则中获取真实的满分，不允许硬编码默认值
-                        max_score = rules_dict.get(section_name)
-                        
-                        # 如果rules_dict中找不到，直接查询规则（考虑通用规则）
-                        if max_score is None:
-                            rule = db.query(GradingRule).filter(
-                                GradingRule.section_type == section_name,
-                                GradingRule.course_name.is_(None),
-                                GradingRule.is_active == True
-                            ).first()
-                            
-                            # 如果还是找不到，尝试不限制course_name
-                            if not rule:
-                                rule = db.query(GradingRule).filter(
-                                    GradingRule.section_type == section_name,
-                                    GradingRule.is_active == True
-                                ).first()
-                            
-                            if rule and rule.max_score:
-                                max_score = rule.max_score
-                        
-                        if max_score is None:
-                            logger.warning(f"无法找到章节 '{section_name}' 的评分规则，使用默认满分10分")
-                            max_score = 10.0  # 获取失败时使用默认值10分
-
-                        # 计算得分：满分减去扣分
-                        score = max(0, max_score - deduction)
-
-                        detailed_scores[section_name] = {
-                            'score': score,
-                            'max_score': max_score,
-                            'deduction': deduction,
-                            'reason': section_info.get('reason', ''),
-                            'suggestion': section_info.get('suggestion', '')
-                        }
-
-            # 如果仍然没有 detailed_scores，尝试从 ai_analysis 中获取
             if not detailed_scores and 'ai_analysis' in ai_analysis:
                 nested_ai = ai_analysis['ai_analysis']
                 detailed_scores = nested_ai.get('detailed_scores', {})
@@ -598,7 +545,7 @@ async def export_score_table(
                 'student_name': batch_result.student_name or '-',
                 'student_id': batch_result.student_id or '-',
                 'course_name': batch_result.course_name or '-',
-                'total_score': batch_result.total_score or 0,
+                'total_score': merged_total if detailed_scores else (batch_result.total_score or 0),
                 'detailed_scores': detailed_scores
             })
         except Exception as e:
@@ -704,205 +651,27 @@ async def export_all_reports(
     for batch_result in batch_results:
         try:
             ai_analysis = json.loads(batch_result.ai_analysis_json) if batch_result.ai_analysis_json else {}
-            ai_sections = ai_analysis.get('sections', {})
-
-            # 优先使用manual_scores_json（动态评分），如果没有则使用AI分析结果
-            detailed_scores = {}
-
+            manual_scores = None
             if batch_result.manual_scores_json:
-                # 使用动态评分规则
                 try:
                     manual_scores = json.loads(batch_result.manual_scores_json)
-                    for section_type, score_data in manual_scores.items():
-                        if isinstance(score_data, dict):
-                            score = score_data.get('score', 0)
-                            teacher_comment = score_data.get('comment', '')
-
-                            # 获取max_score（优先从score_data获取，如果没有则从规则获取）
-                            max_score = score_data.get('max_score')
-                            if max_score is None or max_score == '':
-                                try:
-                                    from app.models.grading import GradingRule
-                                    # 先尝试精确匹配course_name，如果找不到则查找通用规则（course_name为None）
-                                    rule = None
-
-                                    if batch_result.course_name:
-                                        # 先尝试匹配特定课程的规则
-                                        rule = db.query(GradingRule).filter(
-                                            GradingRule.section_type == section_type,
-                                            GradingRule.course_name == batch_result.course_name,
-                                            GradingRule.is_active == True
-                                        ).first()
-
-                                    # 如果找不到特定课程的规则，查找通用规则（course_name为None）
-                                    if not rule:
-                                        rule = db.query(GradingRule).filter(
-                                            GradingRule.section_type == section_type,
-                                            GradingRule.course_name.is_(None),
-                                            GradingRule.is_active == True
-                                        ).first()
-
-                                    # 如果还是找不到，尝试不限制course_name（兼容性处理）
-                                    if not rule:
-                                        rule = db.query(GradingRule).filter(
-                                            GradingRule.section_type == section_type,
-                                            GradingRule.is_active == True
-                                        ).first()
-
-                                    if not rule:
-                                        logger.warning(f"无法找到章节 '{section_type}' 的评分规则，使用默认满分10分")
-                                        max_score = 10.0  # 获取失败时使用默认值10分
-                                    elif not rule.max_score:
-                                        logger.warning(f"评分规则 '{rule.name}' 的满分未设置，使用默认满分10分")
-                                        max_score = 10.0  # 获取失败时使用默认值10分
-                                    else:
-                                        max_score = rule.max_score
-                                except Exception as e:
-                                    logger.warning(f"获取章节 '{section_type}' 的满分失败: {str(e)}，使用默认满分10分")
-                                    max_score = 10.0  # 获取失败时使用默认值10分
-
-                            # 验证和修正score值：确保数据正确性
-                            try:
-                                score_float = float(score) if score is not None else 0.0
-                                max_score_float = float(max_score) if max_score is not None else 10.0
-
-                                # 确保score在合理范围内（0到max_score之间）
-                                score = max(0, min(score_float, max_score_float))
-                                max_score = max_score_float
-                            except (ValueError, TypeError):
-                                # 如果转换失败，使用默认值
-                                score = 0.0
-                                max_score = 10.0
-
-                            # 获取对应的AI分析数据（如果存在）
-                            ai_section = ai_sections.get(section_type, {})
-                            ai_reason = ai_section.get('reason', '') if ai_section else ''
-                            ai_suggestion = ai_section.get('suggestion', '') if ai_section else ''
-
-                            # 教师评语优先，AI评语作为补充
-                            reason = teacher_comment or ai_reason
-                            suggestion = ai_suggestion  # AI建议可以保留
-
-                            # 计算扣分：扣分 = 满分 - 得分
-                            deduction = max_score - score
-
-                            detailed_scores[section_type] = {
-                                'score': score,
-                                'max_score': max_score,
-                                'deduction': deduction,
-                                'reason': reason,
-                                'suggestion': suggestion,
-                                'comment': teacher_comment,  # 保存原始教师评语
-                                'ai_reason': ai_reason,      # 保存AI评语以备后用
-                                'ai_suggestion': ai_suggestion
-                            }
                 except (json.JSONDecodeError, TypeError):
-                    # 如果解析失败，回退到AI分析结果
-                    pass
+                    manual_scores = None
+            if manual_scores:
+                from app.core.grading_score import _upgrade_legacy_manual_scores
+                manual_scores = _upgrade_legacy_manual_scores(manual_scores)
 
-            # 如果没有动态评分或解析失败，使用AI分析结果（向后兼容）
-            if not detailed_scores and ai_sections:
-                for section_type, section_data in ai_sections.items():
-                    if isinstance(section_data, dict):
-                        # 从GradingRule获取max_score，不允许硬编码默认值
-                        max_score = None
-                        try:
-                            from app.models.grading import GradingRule
-                            # 优先从section_data获取，如果没有则从规则获取
-                            max_score = section_data.get('max_score')
+            from app.utils.grading_merge import merge_manual_and_ai_scores
 
-                            # 如果section_data中没有max_score，必须从规则中获取
-                            if max_score is None or max_score == '':
-                                # 先尝试精确匹配course_name，如果找不到则查找通用规则（course_name为None）
-                                rule = None
-
-                                if batch_result.course_name:
-                                    # 先尝试匹配特定课程的规则
-                                    rule = db.query(GradingRule).filter(
-                                        GradingRule.section_type == section_type,
-                                        GradingRule.course_name == batch_result.course_name,
-                                        GradingRule.is_active == True
-                                    ).first()
-
-                                # 如果找不到特定课程的规则，查找通用规则（course_name为None）
-                                if not rule:
-                                    rule = db.query(GradingRule).filter(
-                                        GradingRule.section_type == section_type,
-                                        GradingRule.course_name.is_(None),
-                                        GradingRule.is_active == True
-                                    ).first()
-
-                                # 如果还是找不到，尝试不限制course_name（兼容性处理）
-                                if not rule:
-                                    rule = db.query(GradingRule).filter(
-                                        GradingRule.section_type == section_type,
-                                        GradingRule.is_active == True
-                                    ).first()
-
-                                if not rule:
-                                    logger.warning(f"无法找到章节 '{section_type}' 的评分规则，使用默认满分10分")
-                                    max_score = 10.0  # 获取失败时使用默认值10分
-                                elif not rule.max_score:
-                                    logger.warning(f"评分规则 '{rule.name}' 的满分未设置，使用默认满分10分")
-                                    max_score = 10.0  # 获取失败时使用默认值10分
-                                else:
-                                    max_score = rule.max_score
-                        except Exception as e:
-                            logger.warning(f"获取章节 '{section_type}' 的满分失败: {str(e)}，使用默认满分10分")
-                            max_score = 10.0  # 获取失败时使用默认值10分
-
-                        # 明确区分AI分析结果中的字段含义
-                        # score_deduction: AI计算的扣分数量
-                        # score: 如果存在，可能是AI给出的直接得分
-                        ai_score_deduction = section_data.get('score_deduction', 0)
-                        ai_direct_score = section_data.get('score')
-
-                        # 优先使用直接得分，如果没有则从扣分计算得分
-                        if ai_direct_score is not None and ai_direct_score != '':
-                            # 如果AI提供了直接得分，使用它
-                            try:
-                                score = float(ai_direct_score)
-                                # 验证得分的合理性：不能超过满分，也不能为负数
-                                if score > max_score:
-                                    logger.warning(f"AI得分 {score} 超过满分 {max_score}，使用满分")
-                                    score = max_score
-                                elif score < 0:
-                                    logger.warning(f"AI得分 {score} 为负数，使用0分")
-                                    score = 0.0
-                                deduction = max_score - score
-                            except (ValueError, TypeError):
-                                logger.warning(f"AI得分格式无效，使用扣分计算")
-                                score = max(0, max_score - ai_score_deduction)
-                                deduction = min(ai_score_deduction, max_score)
-                        else:
-                            # 使用扣分计算得分：得分 = 满分 - 扣分
-                            try:
-                                ai_score_deduction = float(ai_score_deduction) if ai_score_deduction else 0.0
-                                score = max(0, max_score - ai_score_deduction)
-                                deduction = min(ai_score_deduction, max_score)
-                            except (ValueError, TypeError):
-                                logger.warning(f"AI扣分数据无效，使用默认值")
-                                score = 0.0
-                                deduction = max_score
-
-                        # 确保数据一致性：得分 + 扣分 = 满分
-                        if abs(score + deduction - max_score) > 0.01:
-                            # 如果不一致，以得分优先重新计算扣分
-                            deduction = max_score - score
-
-                        reason = section_data.get('reason', '')
-                        suggestion = section_data.get('suggestion', '')
-
-                        detailed_scores[section_type] = {
-                            'score': score,
-                            'max_score': max_score,
-                            'deduction': deduction,
-                            'reason': reason or section_data.get('comment', ''),
-                            'suggestion': suggestion or section_data.get('suggestion', '')
-                        }
+            detailed_scores, merged_total = merge_manual_and_ai_scores(
+                db,
+                manual_scores=manual_scores,
+                ai_analysis=ai_analysis,
+                course_name=batch_result.course_name,
+            )
 
             grading_result = {
-                'total_score': batch_result.total_score or 0,
+                'total_score': merged_total if detailed_scores else (batch_result.total_score or 0),
                 'detailed_scores': detailed_scores,
                 'overall_comment': batch_result.overall_comment or '',
                 'improvement_suggestions': batch_result.improvement_suggestions or ''

@@ -10,5 +10,5 @@ def test_judgement_result_model():
 @pytest.mark.skipif(True, reason="requires DashScope API key")
 def test_llm_judge_judge():
     judge = LLMJudge()
-    r = judge.judge("源文本", "目标文本", mode="paraphrase")
+    r = judge.judge("源文本", "目标文本", mode="final_review")
     assert isinstance(r, JudgementResult)

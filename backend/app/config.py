@@ -37,6 +37,13 @@ class Settings(BaseSettings):
     LLM_MAX_RETRIES: int = 3
     LLM_MAX_TOKENS: int = 4096
     LLM_REQUEST_INTERVAL_SECONDS: float = 2.0  # 批改时两次 API 调用之间的最小间隔，用于避免 429
+    # 仅兼容旧 .env；章节批改 system 提示固定为 grading.yaml 的 grade_v1（已不再使用 v2）
+    GRADE_SECTION_SYSTEM_VERSION: str = "v1"
+    GRADE_SECTION_MAX_REFINE_ATTEMPTS: int = 3
+    # 批量模式：先并发初评全部章节，再逐章 judge，再仅对需重评章节 refine（与单章闭环二选一）
+    GRADE_SECTION_BATCH_MODE: bool = True
+    GRADE_SECTION_BATCH_MAX_REFINE_ATTEMPTS: int = 2  # 批量模式下每章最多重评次数（不含初评）
+    LLM_MAX_CONCURRENT_REQUESTS: int = 5  # 批量初评并发上限
     
     # LLM Configuration for Filename Extraction (文件名提取专用配置)
     # 如果未配置，将使用上面的默认配置
@@ -55,11 +62,11 @@ class Settings(BaseSettings):
     LLM_DOC_EXTRACT_MAX_RETRIES: Optional[int] = None
 
     # LLM Configuration for Rule Extraction (规则提取专用配置)
-    # 如果未配置，将使用默认配置
+    # 如果未配置，将使用默认配置；规则提取往往更慢，因此给更长默认超时。
     LLM_RULE_EXTRACT_API_KEY: Optional[str] = None
     LLM_RULE_EXTRACT_API_BASE: Optional[str] = None
     LLM_RULE_EXTRACT_MODEL: Optional[str] = None
-    LLM_RULE_EXTRACT_TIMEOUT: Optional[int] = None
+    LLM_RULE_EXTRACT_TIMEOUT: int = 300
     LLM_RULE_EXTRACT_MAX_RETRIES: Optional[int] = None
 
     
@@ -183,6 +190,14 @@ class Settings(BaseSettings):
     # 快检「同一份 Word 再传 vs 库内自身」：全文相似度算法对长文偏保守，用序列比对单独判定近重复并短路为 ~100%
     PLAGIARISM_SELF_CHECK_SEQUENCE_RATIO: float = 0.985
     PLAGIARISM_SELF_CHECK_PREVIEW_CHARS: int = 1200
+
+    # 快检「纯大模型查重」独立路径（与混合流水线并行，不经过向量/重排）
+    PLAGIARISM_LLM_ONLY_ENABLED: bool = True
+    PLAGIARISM_LLM_ONLY_MAX_COMPARISONS: int = 10
+    PLAGIARISM_LLM_ONLY_MAX_CHARS_PER_DOC: int = 4000
+    PLAGIARISM_LLM_ONLY_TIMEOUT_SECONDS: Optional[int] = 120
+    PLAGIARISM_LLM_ONLY_CONCURRENCY: int = 3
+    PLAGIARISM_LLM_ONLY_PAIR_CACHE_MAX: int = 500
 
     class Config:
         # 确保从 backend 目录加载 .env 文件
