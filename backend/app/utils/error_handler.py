@@ -2,14 +2,32 @@
 统一错误处理工具
 """
 import traceback
-from typing import Optional
-from fastapi import Request, status
+from typing import Any, Optional
+from fastapi import Request, status, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
 from app.utils.exceptions import BaseAppException, to_http_exception
 from app.utils.logger import get_logger
 
 logger = get_logger("error_handler")
+
+
+def _http_exception_message(detail: Any) -> str:
+    if detail is None:
+        return "请求无法完成"
+    if isinstance(detail, str):
+        return detail
+    if isinstance(detail, list):
+        parts = []
+        for item in detail:
+            if isinstance(item, dict):
+                parts.append(str(item.get("msg", item)))
+            else:
+                parts.append(str(item))
+        return "; ".join(parts) if parts else "请求无法完成"
+    if isinstance(detail, dict):
+        return str(detail.get("message", detail))
+    return str(detail)
 
 
 def create_error_response(
@@ -107,14 +125,24 @@ async def handle_validation_exception(
     )
 
 
+async def handle_http_exception(request: Request, exc: HTTPException) -> JSONResponse:
+    """与路由中 raise HTTPException 对齐，避免被通用 Exception 处理器兜底。"""
+    if exc.status_code >= 500:
+        logger.error(
+            "HTTP %s: %s",
+            exc.status_code,
+            exc.detail,
+            extra={"path": request.url.path, "method": request.method},
+        )
+    return create_error_response(
+        message=_http_exception_message(exc.detail),
+        error_code=f"HTTP_{exc.status_code}",
+        status_code=exc.status_code,
+    )
+
+
 async def handle_generic_exception(request: Request, exc: Exception) -> JSONResponse:
     """处理通用异常"""
-    from fastapi import HTTPException
-    
-    # HTTPException应该被正常处理
-    if isinstance(exc, HTTPException):
-        raise exc
-    
     error_trace = traceback.format_exc()
     logger.error(
         f"未处理的异常: {str(exc)}",

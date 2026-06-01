@@ -13,6 +13,7 @@ from app.models.llm_config import UserLLMConfig
 from app.core.llm_integration.client import LLMClient
 from app.config import settings
 from app.utils.api_key_crypto import decrypt_api_key
+from app.utils.llm_config_owner import llm_config_owner_user_id
 from app.utils.logger import get_logger
 from app.core.prompt_config.loader import get_yaml_str
 import asyncio
@@ -219,11 +220,12 @@ async def batch_score(
     相关技术的未来发展趋势及你的评价 	 10 	 没有自己的观点，扣5分； 
     必读经典著作 	 5 	 1篇1分； 
     必读经典论文 	 5 	 1篇1分； 
-    参考文献 	 10 	 1篇1分；格式不正确，扣1分；没有引用，扣1分；5年前的大于5篇，扣1分；外文小于等于3篇，扣1分；
+    参考文献 	 10 	 列表条目总数不足10篇的每缺1篇扣1分；外文文献条数≤3篇扣1分（仅在参考文献章节内计数；不检查正文引用、不检查出版年代）；
     """
     
+    uid = llm_config_owner_user_id(db)
     llm_config = db.query(UserLLMConfig).filter(
-        UserLLMConfig.user_id == 1,
+        UserLLMConfig.user_id == uid,
         UserLLMConfig.is_active == True
     ).first()
     if llm_config:
@@ -238,9 +240,9 @@ async def batch_score(
         )
     else:
         llm_client = LLMClient()
-    
-    request_interval = getattr(settings, "LLM_REQUEST_INTERVAL_SECONDS", 2.0)
-    
+
+    request_interval = getattr(settings, "LLM_REQUEST_INTERVAL_SECONDS", 0.5)
+
     # 处理每个文件
     async def process_file(file_info):
         file, content, file_size = file_info

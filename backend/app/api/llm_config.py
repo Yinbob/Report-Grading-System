@@ -3,6 +3,7 @@ LLM Configuration API routes
 """
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
+from pydantic import ValidationError
 from app.database import get_db
 from app.models.llm_config import UserLLMConfig
 from app.schemas.llm_config import (
@@ -13,7 +14,8 @@ from typing import List, Optional
 from app.core.llm_integration.client import LLMClient
 from app.config import settings
 from app.utils.api_key_crypto import encrypt_api_key, decrypt_api_key
-from datetime import datetime
+from app.utils.llm_config_owner import llm_config_owner_user_id
+from datetime import datetime, timezone
 
 router = APIRouter(prefix="/api/llm-config", tags=["llm-config"])
 
@@ -29,44 +31,36 @@ async def get_llm_configs(
     db: Session = Depends(get_db)
 ):
     """Get all LLM configurations for current user"""
-    configs = db.query(UserLLMConfig).filter(UserLLMConfig.user_id == 1).all()
-    
+    uid = llm_config_owner_user_id(db)
+    configs = db.query(UserLLMConfig).filter(UserLLMConfig.user_id == uid).all()
+
     response_configs = []
     for config in configs:
+        raw_key = decrypt_api_key(config.api_key, settings.SECRET_KEY) if config.api_key else None
+        masked = _mask_api_key(raw_key) if raw_key else None
         try:
             response_data = LLMConfigResponse.model_validate(config)
-        except AttributeError:
-            response_data = LLMConfigResponse.from_orm(config)
-        raw_key = decrypt_api_key(config.api_key, settings.SECRET_KEY) if config.api_key else None
-        response_data.api_key = _mask_api_key(raw_key) if raw_key else None
+            response_data.api_key = masked
+        except (ValidationError, AttributeError, TypeError):
+            response_data = LLMConfigResponse.model_construct(
+                id=config.id,
+                user_id=config.user_id,
+                config_name=config.config_name or "默认配置",
+                api_key=masked,
+                api_base=config.api_base or "https://api.deepseek.com",
+                model=config.model or "deepseek-chat",
+                timeout=config.timeout if config.timeout is not None else 60,
+                max_retries=config.max_retries if config.max_retries is not None else 3,
+                provider_name=config.provider_name or "DeepSeek",
+                is_active=bool(config.is_active) if config.is_active is not None else True,
+                last_tested_at=config.last_tested_at,
+                last_test_result=config.last_test_result,
+                created_at=config.created_at or datetime.now(timezone.utc),
+                updated_at=config.updated_at,
+            )
         response_configs.append(response_data)
-    
+
     return LLMConfigListResponse(configs=response_configs)
-
-
-@router.get("/{config_id}", response_model=LLMConfigResponse)
-async def get_llm_config(
-    config_id: int,
-    db: Session = Depends(get_db)
-):
-    """Get a specific LLM configuration by ID"""
-    config = db.query(UserLLMConfig).filter(
-        UserLLMConfig.id == config_id,
-        UserLLMConfig.user_id == 1
-    ).first()
-    
-    if not config:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="LLM configuration not found"
-        )
-    raw_key = decrypt_api_key(config.api_key, settings.SECRET_KEY) if config.api_key else None
-    try:
-        response_data = LLMConfigResponse.model_validate(config)
-    except AttributeError:
-        response_data = LLMConfigResponse.from_orm(config)
-    response_data.api_key = _mask_api_key(raw_key) if raw_key else None
-    return response_data
 
 
 @router.get("/active/current", response_model=LLMConfigResponse)
@@ -74,9 +68,10 @@ async def get_active_llm_config(
     db: Session = Depends(get_db)
 ):
     """Get current user's active LLM configuration"""
+    uid = llm_config_owner_user_id(db)
     config = db.query(UserLLMConfig).filter(
-        UserLLMConfig.user_id == 1,
-        UserLLMConfig.is_active == True
+        UserLLMConfig.user_id == uid,
+        UserLLMConfig.is_active == True,
     ).first()
     
     if not config:
@@ -93,16 +88,43 @@ async def get_active_llm_config(
     return response_data
 
 
+@router.get("/{config_id}", response_model=LLMConfigResponse)
+async def get_llm_config(
+    config_id: int,
+    db: Session = Depends(get_db)
+):
+    """Get a specific LLM configuration by ID"""
+    uid = llm_config_owner_user_id(db)
+    config = db.query(UserLLMConfig).filter(
+        UserLLMConfig.id == config_id,
+        UserLLMConfig.user_id == uid,
+    ).first()
+
+    if not config:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="LLM configuration not found"
+        )
+    raw_key = decrypt_api_key(config.api_key, settings.SECRET_KEY) if config.api_key else None
+    try:
+        response_data = LLMConfigResponse.model_validate(config)
+    except AttributeError:
+        response_data = LLMConfigResponse.from_orm(config)
+    response_data.api_key = _mask_api_key(raw_key) if raw_key else None
+    return response_data
+
+
 @router.post("", response_model=LLMConfigResponse)
 async def create_llm_config(
     config_data: LLMConfigCreate,
     db: Session = Depends(get_db)
 ):
     """Create LLM configuration for current user"""
+    uid = llm_config_owner_user_id(db)
     # Check if config name already exists for this user
     existing = db.query(UserLLMConfig).filter(
-        UserLLMConfig.user_id == 1,
-        UserLLMConfig.config_name == config_data.config_name
+        UserLLMConfig.user_id == uid,
+        UserLLMConfig.config_name == config_data.config_name,
     ).first()
     if existing:
         raise HTTPException(
@@ -113,13 +135,13 @@ async def create_llm_config(
     # If this config is set to active, deactivate all other configs for this user
     if config_data.is_active if hasattr(config_data, 'is_active') else True:
         db.query(UserLLMConfig).filter(
-            UserLLMConfig.user_id == 1,
-            UserLLMConfig.is_active == True
+            UserLLMConfig.user_id == uid,
+            UserLLMConfig.is_active == True,
         ).update({"is_active": False})
     
     # Create new config
     config = UserLLMConfig(
-        user_id=1,
+        user_id=uid,
         config_name=config_data.config_name,
         api_key=encrypt_api_key(config_data.api_key, settings.SECRET_KEY),
         api_base=config_data.api_base,
@@ -149,11 +171,12 @@ async def update_llm_config(
     db: Session = Depends(get_db)
 ):
     """Update a specific LLM configuration"""
+    uid = llm_config_owner_user_id(db)
     config = db.query(UserLLMConfig).filter(
         UserLLMConfig.id == config_id,
-        UserLLMConfig.user_id == 1
+        UserLLMConfig.user_id == uid,
     ).first()
-    
+
     if not config:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -163,9 +186,9 @@ async def update_llm_config(
     # If updating config name, check for duplicates
     if config_update.config_name is not None and config_update.config_name != config.config_name:
         existing = db.query(UserLLMConfig).filter(
-            UserLLMConfig.user_id == 1,
+            UserLLMConfig.user_id == uid,
             UserLLMConfig.config_name == config_update.config_name,
-            UserLLMConfig.id != config_id
+            UserLLMConfig.id != config_id,
         ).first()
         if existing:
             raise HTTPException(
@@ -176,9 +199,9 @@ async def update_llm_config(
     # If setting this config to active, deactivate all other configs
     if config_update.is_active is True:
         db.query(UserLLMConfig).filter(
-            UserLLMConfig.user_id == 1,
+            UserLLMConfig.user_id == uid,
             UserLLMConfig.id != config_id,
-            UserLLMConfig.is_active == True
+            UserLLMConfig.is_active == True,
         ).update({"is_active": False})
     
     # Update fields
@@ -275,9 +298,10 @@ async def delete_llm_config(
     db: Session = Depends(get_db)
 ):
     """Delete a specific LLM configuration"""
+    uid = llm_config_owner_user_id(db)
     config = db.query(UserLLMConfig).filter(
         UserLLMConfig.id == config_id,
-        UserLLMConfig.user_id == 1
+        UserLLMConfig.user_id == uid,
     ).first()
     
     if not config:
@@ -298,11 +322,12 @@ async def activate_llm_config(
     db: Session = Depends(get_db)
 ):
     """Activate a specific LLM configuration (deactivates all others)"""
+    uid = llm_config_owner_user_id(db)
     config = db.query(UserLLMConfig).filter(
         UserLLMConfig.id == config_id,
-        UserLLMConfig.user_id == 1
+        UserLLMConfig.user_id == uid,
     ).first()
-    
+
     if not config:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -311,8 +336,8 @@ async def activate_llm_config(
     
     # Deactivate all other configs for this user
     db.query(UserLLMConfig).filter(
-        UserLLMConfig.user_id == 1,
-        UserLLMConfig.id != config_id
+        UserLLMConfig.user_id == uid,
+        UserLLMConfig.id != config_id,
     ).update({"is_active": False})
     
     # Activate this config

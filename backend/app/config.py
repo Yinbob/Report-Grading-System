@@ -3,7 +3,7 @@ Application configuration settings
 """
 import os
 from pydantic_settings import BaseSettings
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from typing import Optional
 from pathlib import Path
 
@@ -18,12 +18,12 @@ class Settings(BaseSettings):
     
     # Database（默认使用 backend/course_grading.db 的绝对路径，不受启动目录影响）
     DATABASE_URL: str = _DEFAULT_DATABASE_URL
-    
-    # Security
+    # 与 backend/.env 中 DATABASE_CONNECTION_LABEL 对应（数据库配置页写入，仅备注；勿删否则 forbid 会启动失败）
+    DATABASE_CONNECTION_LABEL: Optional[str] = None
+
+    # Security（API Key 加解密等；未实现 JWT 登录）
     SECRET_KEY: str = _DEFAULT_SECRET
-    ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440  # 24小时
-    
+
     # File Storage（默认使用 backend 下绝对路径）
     UPLOAD_DIR: str = str(_BACKEND_DIR / "uploads")
     MAX_FILE_SIZE: int = 10 * 1024 * 1024  # 10MB
@@ -34,17 +34,24 @@ class Settings(BaseSettings):
     LLM_API_BASE: str = "https://api.deepseek.com"
     LLM_MODEL: str = "deepseek-chat"
     LLM_TIMEOUT: int = 60
+    LLM_CONNECT_TIMEOUT: int = 30
+    LLM_READ_TIMEOUT: int = 300
     LLM_MAX_RETRIES: int = 3
+    # 说明：以下批改相关参数建议在 backend/.env 中显式配置，避免“代码默认值”与运行时不一致造成排查困难。
     LLM_MAX_TOKENS: int = 4096
-    LLM_REQUEST_INTERVAL_SECONDS: float = 2.0  # 批改时两次 API 调用之间的最小间隔，用于避免 429
-    # 仅兼容旧 .env；章节批改 system 提示固定为 grading.yaml 的 grade_v1（已不再使用 v2）
-    GRADE_SECTION_SYSTEM_VERSION: str = "v1"
-    GRADE_SECTION_MAX_REFINE_ATTEMPTS: int = 3
-    # 批量模式：先并发初评全部章节，再逐章 judge，再仅对需重评章节 refine（与单章闭环二选一）
-    GRADE_SECTION_BATCH_MODE: bool = True
-    GRADE_SECTION_BATCH_MAX_REFINE_ATTEMPTS: int = 2  # 批量模式下每章最多重评次数（不含初评）
-    LLM_MAX_CONCURRENT_REQUESTS: int = 5  # 批量初评并发上限
-    
+    # LLM 全局并发上限（跨接口共享）；用于避免投票/批量批改叠加导致打爆上游或本机
+    LLM_MAX_CONCURRENT_REQUESTS: int = 8
+    LLM_REQUEST_INTERVAL_SECONDS: float = 0.5  # 批改/工具轮等两次请求间最小间隔（秒）；0=不间隔
+    LLM_GRADING_TEMPERATURE: float = 0.0  # 批改章节 temperature；0 最利于同文重复批改稳定
+    LLM_LOG_FULL_PROMPTS: bool = False
+    GRADE_SECTION_VOTE_ATTEMPTS: int = 1  # 同一章并行调用次数；1=单次；2~5=多轮；有效结果的 score_deduction：2 次取均值，≥3 次取中位数（grading_failed 不参与）
+    # 多篇章节批改并发上限；1=串行（章节间间隔 LLM_REQUEST_INTERVAL_SECONDS）；>1 为并行
+    GRADE_SECTIONS_MAX_CONCURRENT: int = 1
+    # 章节批改：首次模型输出无法解析为合法 JSON 结果时，是否自动再请求一次（仅多 1 次）
+    GRADE_SECTION_JSON_RETRY_ONCE: bool = True
+    # 自动批改：与规则匹配成功且能提取到正文的章节数低于此值时记「不足章节」警告（可按课程规则条数在 .env 调小）
+    GRADER_MIN_REQUIRED_MATCHED_SECTIONS: int = 8
+
     # LLM Configuration for Filename Extraction (文件名提取专用配置)
     # 如果未配置，将使用上面的默认配置
     LLM_FILENAME_EXTRACT_API_KEY: Optional[str] = None
@@ -83,14 +90,14 @@ class Settings(BaseSettings):
     LOG_LEVEL: str = "DEBUG"
     LOG_FILE: Optional[str] = None  # 如果为None，则使用默认路径
     
-    # Plagiarism / 五层查重（全部从环境变量读取，不在代码里给默认值）
+    # Plagiarism / 五层查重（多数项须环境变量；SIMHASH 阈值见下条默认）
     PLAGIARISM_REDIS_URL: str
     HF_HUB_CACHE: Optional[str] = "D:/huggingface/hub"
     TRANSFORMERS_OFFLINE: Optional[str] = "1"
     HF_HUB_OFFLINE: Optional[str] = "1"
     PLAGIARISM_BGE_MODEL: str
     PLAGIARISM_RERANKER_MODEL: str
-    PLAGIARISM_SIMHASH_THRESHOLD: int
+    PLAGIARISM_SIMHASH_THRESHOLD: int = 12  # SimHash 汉明距离上限；越大候选越多（已取消指纹第二档放宽重试）
     PLAGIARISM_VECTOR_TOP_K: int
     PLAGIARISM_VECTOR_EF: int
     PLAGIARISM_RERANK_HIGH_THRESHOLD: float
@@ -140,6 +147,29 @@ class Settings(BaseSettings):
     PLAGIARISM_VECTOR_MISS_MIN_DISPLAY_SIM: float = 0.05
     PLAGIARISM_BATCH_RERANK_CHUNK_CHARS: int = 1000
     PLAGIARISM_BATCH_RERANK_MAX_CHUNKS: int = 15
+    # 批量互查：全文相似度≥此值（0~1）的文档并入同一「近重复」簇，共享互查分数与 100% 互判；略低于 1 可合并 .doc/.docx 解析差
+    PLAGIARISM_BATCH_DUPLICATE_CLUSTER_MIN_SIM: float = 0.985
+    # 簇合并：介于 [loose, strict) 时再做过规范化 + 截断 difflib 二次判断
+    PLAGIARISM_BATCH_DUPLICATE_LOOSE_SIM: float = 0.97
+    PLAGIARISM_BATCH_DUPLICATE_NORM_RATIO_MIN: float = 0.99
+    PLAGIARISM_BATCH_DUPLICATE_NORM_RATIO_MAX_CHARS: int = 12000
+
+    # 批量两两互查（pairwise_in_memory）：query 侧参与挖证据的切块数；<=0 时沿用 PLAGIARISM_RERANKER_MAX_QUERY_CHUNKS
+    PLAGIARISM_BATCH_PAIRWISE_RERANK_MAX_QUERY_CHUNKS: int = 6
+    # 批量互查流水线失败时的字面回退：先 jieba 分词再算词级相似度，改善中文
+    PLAGIARISM_BATCH_LEXICAL_JIEBA: bool = True
+    # pairwise_in_memory：用 BGE 对查询/对比切块算内积得分并排序（对齐库检索语义排序，缩小与单文件查重分差）
+    PLAGIARISM_PAIRWISE_IN_MEMORY_EMBEDDING: bool = True
+    # 互查时为对比文档参与打分的最大块数（越大越准、越慢）
+    PLAGIARISM_PAIRWISE_MAX_DOC_CHUNKS_TO_SCORE: int = 120
+    # 互查块召回：内存临时 faiss.IndexFlatIP（与持久库同为 flat IP）；false 时用 numpy 内积
+    PLAGIARISM_PAIRWISE_USE_TEMP_FAISS: bool = True
+    # 批量互查：将本批切块合并为内存临时向量池，按篇检索时排除自身，再交给重排（互查结束即释放）
+    PLAGIARISM_BATCH_USE_UNIFIED_VECTOR_POOL: bool = True
+    # 每篇仅与 SimHash 汉明距离最小的 K 篇做 BGE+重排；0=对全部篇深度互查
+    PLAGIARISM_BATCH_MUTUAL_TOP_K_PER_DOC: int = 0
+    # 某篇在 source=batch 的最高分(%)仍低于此值时，对先前仅 batch_lexical 的篇补跑深度；0=关闭
+    PLAGIARISM_BATCH_MUTUAL_EXPAND_IF_MAX_DEEP_LT: float = 0.0
 
     # 分段证据提取：在 reranker 给出较高相似度但局部对齐严格门槛找不到片段时，
     # 允许适度放宽阈值，避免“只剩一个文档有片段”的体验问题。
@@ -193,11 +223,19 @@ class Settings(BaseSettings):
 
     # 快检「纯大模型查重」独立路径（与混合流水线并行，不经过向量/重排）
     PLAGIARISM_LLM_ONLY_ENABLED: bool = True
-    PLAGIARISM_LLM_ONLY_MAX_COMPARISONS: int = 10
-    PLAGIARISM_LLM_ONLY_MAX_CHARS_PER_DOC: int = 4000
+    # 纯大模型查重：0=比对篇数完全由快检「对比范围」拉取的候选数决定（选「全部」即对全部候选逐篇 LLM）；>0 时再截断为该上限（防误操作）
+    PLAGIARISM_LLM_ONLY_MAX_COMPARISONS: int = 0
+    # 纯大模型查重送入 LLM 的单侧正文上限；<=0 表示不截断、全文送入（受 API 上下文与费用约束）
+    PLAGIARISM_LLM_ONLY_MAX_CHARS_PER_DOC: int = 0
     PLAGIARISM_LLM_ONLY_TIMEOUT_SECONDS: Optional[int] = 120
     PLAGIARISM_LLM_ONLY_CONCURRENCY: int = 3
+    # 纯大模型查重：两次实际调用 LLM 之间至少间隔的秒数（全局、跨线程）；0=不额外限速
+    PLAGIARISM_LLM_ONLY_MIN_INTERVAL_SECONDS: float = Field(default=0.0, ge=0.0, le=120.0)
     PLAGIARISM_LLM_ONLY_PAIR_CACHE_MAX: int = 500
+    # 异步快检 plagiarism_check_tasks：仅删除 completed/failed 且超过保留期的行；0=关闭
+    PLAGIARISM_TASK_RETENTION_HOURS: int = Field(default=24, ge=0, le=8760)
+    # 后台执行上述清理的周期（秒）
+    PLAGIARISM_TASK_CLEANUP_INTERVAL_SECONDS: int = Field(default=3600, ge=60, le=86400)
 
     class Config:
         # 确保从 backend 目录加载 .env 文件
@@ -229,5 +267,13 @@ class Settings(BaseSettings):
             self.DATABASE_URL = f"sqlite:///{path.as_posix()}"
         return self
 
+
+# 先合并 .env 到 os.environ（override=True）：避免系统/conda 里残留的 DATABASE_URL=sqlite
+# 覆盖本仓库 backend/.env 中已保存的 MySQL 地址，导致「保存并重启后仍显示 SQLite」。
+_env_fp = _BACKEND_DIR / ".env"
+if _env_fp.is_file():
+    from dotenv import load_dotenv
+
+    load_dotenv(_env_fp, encoding="utf-8", override=True)
 
 settings = Settings()

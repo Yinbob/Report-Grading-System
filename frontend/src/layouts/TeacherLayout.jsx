@@ -1,21 +1,29 @@
-import React from 'react'
+import React, { useMemo, Suspense, lazy } from 'react'
 import { Routes, Route, Navigate, useNavigate, useLocation } from 'react-router-dom'
-import { Layout, Menu, Avatar, Dropdown } from 'antd'
+import { Layout, Menu, Avatar, Dropdown, Spin } from 'antd'
 import {
   EditOutlined,
   BarChartOutlined,
   SettingOutlined,
   UserOutlined,
-  SearchOutlined
+  SearchOutlined,
+  DatabaseOutlined,
 } from '@ant-design/icons'
-import GradingCenter from '../pages/teacher/GradingCenter'
-import GradingWorkspace from '../pages/teacher/GradingWorkspace'
-import BatchGradingWorkspace from '../pages/teacher/BatchGradingWorkspace'
-import Analytics from '../pages/teacher/Analytics'
-import RuleConfig from '../pages/teacher/RuleConfig'
-import LLMConfig from '../pages/teacher/LLMConfig'
-import QuickCheck from '../pages/QuickCheck'
-import Profile from '../pages/Profile'
+
+const GradingCenter = lazy(() => import('../pages/teacher/GradingCenter'))
+const GradingWorkspace = lazy(() => import('../pages/teacher/GradingWorkspace'))
+const Analytics = lazy(() => import('../pages/teacher/Analytics'))
+const RuleConfig = lazy(() => import('../pages/teacher/RuleConfig'))
+const LLMConfig = lazy(() => import('../pages/teacher/LLMConfig'))
+const DatabaseConfig = lazy(() => import('../pages/teacher/DatabaseConfig'))
+const QuickCheck = lazy(() => import('../pages/QuickCheck'))
+const Profile = lazy(() => import('../pages/Profile'))
+
+const PageFallback = () => (
+  <div style={{ display: 'flex', justifyContent: 'center', padding: 48 }}>
+    <Spin size="large" />
+  </div>
+)
 
 const { Header, Sider, Content } = Layout
 
@@ -24,7 +32,7 @@ const TeacherLayout = () => {
   const location = useLocation()
   const user = { name: '用户' }
 
-  const menuItems = [
+  const menuItems = useMemo(() => [
     {
       key: '/teacher/grading',
       icon: <EditOutlined />,
@@ -50,7 +58,22 @@ const TeacherLayout = () => {
       icon: <SettingOutlined />,
       label: '大模型配置',
     },
-  ]
+    {
+      key: '/teacher/database-config',
+      icon: <DatabaseOutlined />,
+      label: '数据库配置',
+    },
+  ], [])
+
+  const menuSelectedKeys = useMemo(() => {
+    const path = location.pathname
+    const keys = menuItems
+      .map((i) => i.key)
+      .filter((key) => path === key || path.startsWith(`${key}/`))
+    if (keys.length === 0) return []
+    keys.sort((a, b) => b.length - a.length)
+    return [keys[0]]
+  }, [location.pathname, menuItems])
 
   const handleUserMenuClick = ({ key }) => {
     if (key === 'profile') {
@@ -85,25 +108,27 @@ const TeacherLayout = () => {
         <Sider width={200} style={{ background: '#fff' }}>
           <Menu
             mode="inline"
-            selectedKeys={[location.pathname]}
+            selectedKeys={menuSelectedKeys}
             items={menuItems}
             onClick={({ key }) => navigate(key)}
             style={{ height: '100%', borderRight: 0 }}
           />
         </Sider>
         <Content style={{ padding: '24px', background: '#f0f2f5' }}>
-          <Routes>
-            <Route path="grading" element={<GradingCenter />} />
-            <Route path="grading/:id" element={<GradingWorkspace />} />
-            <Route path="grading/document/:documentId" element={<GradingWorkspace />} />
-            <Route path="grading/batch/:batchResultId" element={<GradingWorkspace />} />
-            <Route path="analytics" element={<Analytics />} />
-            <Route path="quick-check" element={<QuickCheck />} />
-            <Route path="rules" element={<RuleConfig />} />
-            <Route path="llm-config" element={<LLMConfig />} />
-            <Route path="profile" element={<Profile />} />
-            <Route path="" element={<Navigate to="/teacher/grading" replace />} />
-          </Routes>
+          <Suspense fallback={<PageFallback />}>
+            <Routes>
+              <Route path="grading" element={<GradingCenter />} />
+              <Route path="grading/document/:documentId" element={<GradingWorkspace />} />
+              <Route path="grading/batch/:batchResultId" element={<GradingWorkspace />} />
+              <Route path="analytics" element={<Analytics />} />
+              <Route path="quick-check" element={<QuickCheck />} />
+              <Route path="rules" element={<RuleConfig />} />
+              <Route path="llm-config" element={<LLMConfig />} />
+              <Route path="database-config" element={<DatabaseConfig />} />
+              <Route path="profile" element={<Profile />} />
+              <Route path="" element={<Navigate to="/teacher/grading" replace />} />
+            </Routes>
+          </Suspense>
         </Content>
       </Layout>
     </Layout>

@@ -39,6 +39,23 @@ class _PairResultCache:
 
 _pair_cache = _PairResultCache(settings.PLAGIARISM_LLM_ONLY_PAIR_CACHE_MAX)
 
+_llm_only_spacing_lock = threading.Lock()
+_llm_only_next_start_monotonic: float = 0.0
+
+
+def _await_llm_only_pair_spacing() -> None:
+    """全局限制「下一次发起 LLM 比对」的最早时刻，避免多篇并行时仍显得过快或打满 QPS。"""
+    gap = float(getattr(settings, "PLAGIARISM_LLM_ONLY_MIN_INTERVAL_SECONDS", 0.0) or 0.0)
+    if gap <= 0:
+        return
+    global _llm_only_next_start_monotonic
+    with _llm_only_spacing_lock:
+        now = time.monotonic()
+        if now < _llm_only_next_start_monotonic:
+            time.sleep(_llm_only_next_start_monotonic - now)
+            now = time.monotonic()
+        _llm_only_next_start_monotonic = now + gap
+
 
 def _cache_key(source: str, target: str, model: str) -> str:
     raw = f"{model}|{source}|{target}"
@@ -63,6 +80,7 @@ def _judge_one_pair(
 
     err: Optional[str] = None
     try:
+        _await_llm_only_pair_spacing()
         with sem:
             judge = LLMJudge(llm_client=llm_client)
             j = judge.judge(source, target, mode="quick_screen")
@@ -92,12 +110,23 @@ def run_llm_only_pipeline(
     if not settings.PLAGIARISM_LLM_ONLY_ENABLED:
         return [], {"mode": "llm_only", "disabled": True, "reason": "PLAGIARISM_LLM_ONLY_ENABLED=false"}
 
-    max_cmp = max(1, int(settings.PLAGIARISM_LLM_ONLY_MAX_COMPARISONS))
-    max_chars = max(500, int(settings.PLAGIARISM_LLM_ONLY_MAX_CHARS_PER_DOC))
+    n_candidates = len(comparison_docs)
+    cap = int(getattr(settings, "PLAGIARISM_LLM_ONLY_MAX_COMPARISONS", 0) or 0)
+    if cap > 0:
+        max_cmp = min(n_candidates, cap)
+    else:
+        max_cmp = n_candidates
+
+    cap_chars = int(settings.PLAGIARISM_LLM_ONLY_MAX_CHARS_PER_DOC)
+    unlimited = cap_chars <= 0
+    max_chars = None if unlimited else max(500, cap_chars)
     concurrency = max(1, min(32, int(settings.PLAGIARISM_LLM_ONLY_CONCURRENCY)))
 
     source_raw = (llm_query_text_full if llm_query_text_full is not None else query_text) or ""
-    source_trunc, source_was_trunc = truncate_to_sentences(source_raw, max_chars)
+    if unlimited:
+        source_trunc, source_was_trunc = source_raw, False
+    else:
+        source_trunc, source_was_trunc = truncate_to_sentences(source_raw, max_chars)  # type: ignore[arg-type]
 
     sliced = comparison_docs[:max_cmp]
     total_pairs = len(sliced)
@@ -118,7 +147,10 @@ def run_llm_only_pipeline(
             target_raw = llm_doc_texts_full.get(str(did), "") or ""
         if not target_raw:
             target_raw = doc.get("text") or ""
-        target_trunc, target_was_trunc = truncate_to_sentences(target_raw, max_chars)
+        if unlimited:
+            target_trunc, target_was_trunc = target_raw, False
+        else:
+            target_trunc, target_was_trunc = truncate_to_sentences(target_raw, max_chars)  # type: ignore[arg-type]
 
         sim_01, verdict, reasoning, err = _judge_one_pair(
             llm_client, source_trunc, target_trunc, sem, model_label
@@ -180,6 +212,7 @@ def run_llm_only_pipeline(
     meta: Dict[str, Any] = {
         "mode": "llm_only",
         "max_comparisons": max_cmp,
+        "max_comparisons_env_cap": cap if cap > 0 else None,
         "compared": len(ordered),
         "total_candidates": len(comparison_docs),
         "truncated_max_chars": max_chars,
@@ -187,9 +220,12 @@ def run_llm_only_pipeline(
         "concurrency": concurrency,
         "duration_seconds": round(elapsed, 3),
         "pair_cache_max": settings.PLAGIARISM_LLM_ONLY_PAIR_CACHE_MAX,
+        "min_interval_seconds": float(
+            getattr(settings, "PLAGIARISM_LLM_ONLY_MIN_INTERVAL_SECONDS", 0.0) or 0.0
+        ),
         "failures": failures,
     }
-    if len(comparison_docs) > max_cmp:
+    if cap > 0 and n_candidates > max_cmp:
         meta["capped"] = True
 
     return ordered, meta

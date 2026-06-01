@@ -1,8 +1,6 @@
 import enum
 from sqlalchemy import Column, String, Integer, DateTime, Text, Enum
-from sqlalchemy.sql import func
-
-from app.database import Base
+from app.database import Base, utc_now
 
 
 class PlagiarismTaskStatus(str, enum.Enum):
@@ -34,5 +32,5 @@ class PlagiarismCheckTask(Base):
     exclude_doc_id = Column(Integer, nullable=True)
     result_json = Column(Text, nullable=True)
     error_message = Column(Text, nullable=True)
-    created_at = Column(DateTime(timezone=True), server_default=func.now())
-    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+    created_at = Column(DateTime(timezone=True), default=utc_now)
+    updated_at = Column(DateTime(timezone=True), onupdate=utc_now)

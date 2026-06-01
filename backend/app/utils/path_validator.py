@@ -1,7 +1,6 @@
 """
 文件路径验证工具，防止路径遍历攻击
 """
-import os
 import tempfile
 from pathlib import Path
 from typing import Optional
@@ -33,10 +32,15 @@ def validate_file_path(file_path: str, allowed_base_dir: Optional[str] = None) -
     else:
         base_dir_upload = Path(settings.UPLOAD_DIR).resolve()
         temp_dir = Path(tempfile.gettempdir()).resolve()
-        if not path_obj.is_absolute():
-            normalized_path = (base_dir_upload.parent / path_obj).resolve()
-        else:
+        if path_obj.is_absolute():
             normalized_path = path_obj.resolve()
+        else:
+            candidate_cwd = path_obj.resolve()
+            try:
+                candidate_cwd.relative_to(base_dir_upload)
+                normalized_path = candidate_cwd
+            except ValueError:
+                normalized_path = (base_dir_upload / path_obj).resolve()
         try:
             normalized_path.relative_to(temp_dir)
             base_dir = temp_dir

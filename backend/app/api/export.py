@@ -16,8 +16,10 @@ import tempfile
 import csv
 from datetime import datetime
 from urllib.parse import quote
+from app.utils.logger import get_logger
 
 router = APIRouter(prefix="/api/export", tags=["export"])
+logger = get_logger("export")
 
 
 class ScoreResultExportRequest(BaseModel):
@@ -132,8 +134,11 @@ async def export_score_result(
                             doc.add_paragraph(f'{key}：{value}')
                     else:
                         doc.add_paragraph(detailed_reasoning)
-                except:
-                    # 解析失败，按原样处理
+                except json.JSONDecodeError as e:
+                    logger.warning(
+                        "评分理由按 JSON 解析失败，已按纯文本分段写入: %s",
+                        e,
+                    )
                     paragraphs = detailed_reasoning.split('\n')
                     for para in paragraphs:
                         if para.strip():
@@ -307,8 +312,11 @@ async def export_score_result_pdf(
                     suggestion = score_info.get('suggestion', '')
                     grading_failed = bool(score_info.get('grading_failed', False))
                     if grading_failed:
-                        score = 0.0
-                        deduction = max_score
+                        try:
+                            score = float(max_score)
+                        except (TypeError, ValueError):
+                            score = 0.0
+                        deduction = 0.0
                     else:
                         if score_info.get('score') is not None and score_info.get('score') != '':
                             score = score_info.get('score', 0)

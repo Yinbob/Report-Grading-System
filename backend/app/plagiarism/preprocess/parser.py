@@ -37,55 +37,83 @@ def _classify_sentence(text: str) -> SentenceType:
     return "body"
 
 
-def _extract_text_docx(content: bytes) -> str:
-    from docx import Document
-    from io import BytesIO
-    doc = Document(BytesIO(content))
-    parts: List[str] = []
-    for p in doc.paragraphs:
-        if p.text.strip():
-            parts.append(p.text)
-    for table in doc.tables:
-        for row in table.rows:
-            for cell in row.cells:
-                if cell.text.strip():
-                    parts.append(cell.text)
-    return "\n".join(parts)
+def _skip_raw_text_by_page(raw_text: str, start_from_page: int) -> str:
+    if start_from_page <= 1:
+        return raw_text
+    if "\f" in raw_text:
+        pages = raw_text.split("\f")
+        if len(pages) >= start_from_page:
+            return "\n".join(pages[start_from_page - 1 :])
+    parts = raw_text.splitlines()
+    approx_skip = (start_from_page - 1) * 20
+    return "\n".join(parts[approx_skip:])
 
 
-def _extract_text_pdf_path(file_path: str) -> str:
+def _extract_text_docx(
+    content: bytes, start_from_page: int = 1, filename: Optional[str] = None
+) -> str:
+    """与 FileProcessor / 批改路径一致的正文提取（含文件名题目锚点、段落表格文档序）。"""
+    from app.core.file_processor.processor import FileProcessor
+
+    fp = FileProcessor()
+    try:
+        return fp.parse_docx_content(
+            content, start_from_page=start_from_page, filename=filename
+        )
+    except ValueError as e:
+        if "内容为空" in str(e):
+            return ""
+        raise
+
+
+def _extract_text_pdf_path(file_path: str, start_from_page: int = 1) -> str:
     try:
         import fitz
     except ImportError:
         raise PlagiarismPreprocessError("PyMuPDF (fitz) 未安装，无法解析 PDF")
+
     doc = fitz.open(file_path)
     texts = []
-    for page in doc:
-        text = page.get_text()
+    ocr = None
+    for page_number, page in enumerate(doc, start=1):
+        if page_number < start_from_page:
+            continue
+        text = page.get_text("text")
         if text.strip():
             texts.append(text)
-        elif page.get_images():
+            continue
+
+        if not page.get_images():
+            continue
+
+        if ocr is None:
             try:
                 from paddleocr import PaddleOCR
                 ocr = PaddleOCR(use_angle_cls=True, lang="ch", show_log=False)
-                for img in page.get_images():
-                    xref = img[0]
-                    base = doc.extract_image(xref)
-                    pix = fitz.Pixmap(doc, xref)
-                    if pix.n - pix.alpha < 4:
-                        img_bytes = pix.tobytes("png")
-                        result = ocr.ocr(img_bytes)
-                        if result and result[0]:
-                            for line in result[0]:
-                                if len(line) >= 2 and line[1]:
-                                    texts.append(line[1][0])
             except ImportError:
-                pass
+                ocr = False
+
+        if ocr is False:
+            continue
+
+        for img in page.get_images():
+            xref = img[0]
+            pix = fitz.Pixmap(doc, xref)
+            try:
+                if pix.n - pix.alpha < 4:
+                    img_bytes = pix.tobytes("png")
+                    result = ocr.ocr(img_bytes)
+                    if result and result[0]:
+                        for line in result[0]:
+                            if len(line) >= 2 and line[1]:
+                                texts.append(line[1][0])
+            finally:
+                pix = None
     doc.close()
     return "\n".join(texts)
 
 
-def _extract_text_from_path(file_path: str) -> str:
+def _extract_text_from_path(file_path: str, start_from_page: int = 1) -> tuple[str, bool]:
     path = Path(file_path)
     if not path.exists():
         raise PlagiarismPreprocessError(f"文件不存在: {file_path}")
@@ -97,9 +125,9 @@ def _extract_text_from_path(file_path: str) -> str:
             from app.core.file_processor.processor import FileProcessor
             fp = FileProcessor()
             content = fp.doc_to_docx(content, path.name)
-        return _extract_text_docx(content)
+        return _extract_text_docx(content, start_from_page, filename=path.name), True
     if suf == ".pdf":
-        return _extract_text_pdf_path(str(path))
+        return _extract_text_pdf_path(str(path), start_from_page), True
     raise PlagiarismPreprocessError(f"不支持的文件格式: {suf}")
 
 
@@ -128,13 +156,11 @@ class DocumentParser:
 
     def parse(self, file_path: str, paper_id: str = "", start_from_page: int = 1) -> List[Sentence]:
         with layer_timer(logger, "preprocess", {"file_path": file_path}):
-            raw = _extract_text_from_path(file_path)
+            raw, already_paginated = _extract_text_from_path(file_path, start_from_page)
             if not raw.strip():
                 return []
-            if start_from_page > 1:
-                parts = raw.split("\n")
-                approx_skip = (start_from_page - 1) * 20
-                raw = "\n".join(parts[approx_skip:])
+            if not already_paginated:
+                raw = _skip_raw_text_by_page(raw, start_from_page)
             return self._raw_to_sentences(raw, paper_id or Path(file_path).stem)
 
     def parse_from_bytes(
@@ -153,15 +179,17 @@ class DocumentParser:
                     from app.core.file_processor.processor import FileProcessor
                     fp = FileProcessor()
                     content = fp.doc_to_docx(content, path.name)
-                raw = _extract_text_docx(content)
+                raw = _extract_text_docx(content, start_from_page, filename=filename)
+                already_paginated = True
             elif suf == ".pdf":
                 with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
                     tmp.write(content)
                     tmp_path = tmp.name
                 try:
-                    raw = _extract_text_pdf_path(tmp_path)
+                    raw = _extract_text_pdf_path(tmp_path, start_from_page)
                 finally:
                     Path(tmp_path).unlink(missing_ok=True)
+                already_paginated = True
             else:
                 raise PlagiarismPreprocessError(f"不支持的文件格式: {suf}")
 
@@ -177,10 +205,8 @@ class DocumentParser:
                     )
                 ]
 
-            if start_from_page > 1:
-                parts = raw.split("\n")
-                approx_skip = (start_from_page - 1) * 20
-                raw = "\n".join(parts[approx_skip:])
+            if not already_paginated:
+                raw = _skip_raw_text_by_page(raw, start_from_page)
 
             sentences = self._raw_to_sentences(raw, paper_id)
 

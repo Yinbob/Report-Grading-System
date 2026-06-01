@@ -1,6 +1,7 @@
 """
 Extract metadata from documents
 """
+import os
 import re
 import json
 from typing import Dict, Optional, List
@@ -27,19 +28,25 @@ class MetadataExtractor:
         分隔符可以是：-、_、空格，或者连着（无分隔符）
 
         Args:
-            filename: 文件名（不含扩展名）
+            filename: 文件名或含相对路径（如文件夹上传时的「子目录/文件名.docx」）；解析时只取最后一段，避免把文件夹名拼进课程名等字段。
 
         Returns:
             包含元数据的字典
         """
-        # 检查缓存
+        if not filename:
+            return {}
+        name_for_rules = os.path.basename(str(filename).strip().replace("\\", "/"))
+        if not name_for_rules or name_for_rules in (".", ".."):
+            return {}
+
+        # 检查缓存（仍用调用方传入的完整字符串作 key，避免同 basename 不同路径误共用缓存）
         if filename in self._filename_cache:
             logger.debug(f"使用缓存的文件名元数据: {filename}")
             return self._filename_cache[filename]
 
-        # 提取元数据
+        # 提取元数据（仅对最后一段文件名做规则解析）
         try:
-            result = self._extract_with_rules(filename)
+            result = self._extract_with_rules(name_for_rules)
             # 缓存结果
             self._filename_cache[filename] = result
             return result
@@ -445,7 +452,15 @@ class MetadataExtractor:
         return ''
     
     
-    async def extract_sections(self, file_path: str, expected_sections: Optional[List[str]] = None, start_from_page: int = 1, filename: Optional[str] = None, process_images: bool = True) -> Dict[str, str]:
+    async def extract_sections(
+        self,
+        file_path: str,
+        expected_sections: Optional[List[str]] = None,
+        start_from_page: int = 1,
+        filename: Optional[str] = None,
+        process_images: bool = True,
+        outline_only: bool = False,
+    ) -> Dict[str, str]:
         """
         从结构化数据中提取章节（直接使用已提取的结构化数据，不再重复遍历段落）
         支持图片提取和视觉大模型处理
@@ -460,6 +475,7 @@ class MetadataExtractor:
                            If filename is provided and report title is found, this parameter is ignored.
             filename: Optional filename to extract report title for locating content start.
             process_images: Whether to process images using vision model (default: True)
+            outline_only: True 时仅识别章节标题与边界，各节正文为空，供先匹配再截取。
         
         Returns:
             Dictionary mapping section names (as found in document) to their content
@@ -468,9 +484,10 @@ class MetadataExtractor:
         from app.core.document_structure.structure_converter import DocumentStructureConverter
         structure_converter = DocumentStructureConverter()
         structured_data = await structure_converter.convert_to_structured_data(
-            file_path, 
-            filename or "", 
-            expected_sections=expected_sections
+            file_path,
+            filename or "",
+            expected_sections=expected_sections,
+            fill_section_text=not outline_only,
         )
         
         # 从结构化数据中获取章节信息
@@ -481,6 +498,14 @@ class MetadataExtractor:
         if not sections_data:
             logger.warning("结构化数据中未找到任何章节")
             return {}
+
+        if outline_only:
+            result_outline = {name: "" for name in sections_data.keys()}
+            if result_outline:
+                logger.info(
+                    f"提取到 {len(result_outline)} 个章节（仅标题轮廓，正文在章节匹配后按文档元素序列截取）"
+                )
+            return result_outline
         
         # 构建期望章节的映射表
         expected_section_map = {}
@@ -612,7 +637,15 @@ class MetadataExtractor:
         
         return result_sections
     
-    async def extract_all_metadata(self, file_path: str, filename: str, expected_sections: Optional[List[str]] = None, start_from_page: int = 1, process_images: bool = True) -> Dict:
+    async def extract_all_metadata(
+        self,
+        file_path: str,
+        filename: str,
+        expected_sections: Optional[List[str]] = None,
+        start_from_page: int = 1,
+        process_images: bool = True,
+        section_outline_only: bool = False,
+    ) -> Dict:
         """
         Extract all metadata from file
         
@@ -624,6 +657,7 @@ class MetadataExtractor:
                            Since python-docx doesn't support page numbers directly,
                            we approximate using paragraph count (20 paragraphs per page).
             process_images: Whether to process images using vision model (default: True)
+            section_outline_only: True 时 sections 仅含章节名与空正文（自动批改路径：先匹配再截取正文）
         
         Returns:
             Dictionary containing all extracted metadata
@@ -640,7 +674,14 @@ class MetadataExtractor:
         metadata.update(filename_metadata)
         
         # Extract sections (with expected sections for better matching)
-        sections = await self.extract_sections(file_path, expected_sections=expected_sections, start_from_page=start_from_page, filename=filename, process_images=process_images)
+        sections = await self.extract_sections(
+            file_path,
+            expected_sections=expected_sections,
+            start_from_page=start_from_page,
+            filename=filename,
+            process_images=process_images,
+            outline_only=section_outline_only,
+        )
         metadata['sections'] = sections
         
         # Calculate word count (only from content starting from specified page)
@@ -663,7 +704,6 @@ class MetadataExtractor:
         filename: str, 
         expected_sections: Optional[List[str]] = None,
         start_from_page: int = 1,
-        save_assets: bool = True
     ) -> Dict:
         """
         提取完整的文档结构（使用DocumentStructureConverter）
@@ -673,14 +713,12 @@ class MetadataExtractor:
             filename: 文件名
             expected_sections: 期望的章节列表
             start_from_page: 从第几页开始处理
-            save_assets: 是否保存资源文件（图片、表格等）
         
         Returns:
             完整的结构化数据字典
         """
         from app.core.document_structure.structure_converter import DocumentStructureConverter
         converter = DocumentStructureConverter()
-        # convert_to_structured_data 方法不支持 save_assets 参数，但会在内部处理资源保存
         return await converter.convert_to_structured_data(
             file_path=file_path,
             filename=filename,

@@ -26,7 +26,6 @@ class BasicInfo:
 class ExtractionInfo:
     """提取信息"""
     method: str = "auto"  # auto | manual
-    confidence: float = 0.0
     extracted_at: Optional[str] = None
 
 
@@ -127,7 +126,11 @@ class DocumentStructure:
         # 解析元数据
         metadata_dict = doc_data.get("metadata", {})
         basic_info = BasicInfo(**metadata_dict.get("basic_info", {}))
-        extraction_info = ExtractionInfo(**metadata_dict.get("extraction_info", {}))
+        ei = metadata_dict.get("extraction_info") or {}
+        extraction_info = ExtractionInfo(
+            method=ei.get("method", "auto"),
+            extracted_at=ei.get("extracted_at"),
+        )
         metadata = Metadata(basic_info=basic_info, extraction_info=extraction_info)
         
         return cls(

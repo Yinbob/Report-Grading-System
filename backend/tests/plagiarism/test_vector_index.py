@@ -1,9 +1,13 @@
 import pytest
+
+pytest.importorskip("faiss")
+
 import numpy as np
 from app.plagiarism.vector_index import VectorIndex, SearchResult
 
+pytestmark = pytest.mark.native_index
 
-@pytest.mark.skipif(True, reason="requires Milvus")
+
 def test_vector_index_search():
     vi = VectorIndex()
     q = np.random.randn(1024).astype(np.float32)

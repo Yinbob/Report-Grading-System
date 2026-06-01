@@ -8,8 +8,10 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.audit_log import AuditLog, LogAction
 from pydantic import BaseModel
+from app.utils.logger import get_logger
 
 router = APIRouter(prefix="/api/audit-logs", tags=["audit-logs"])
+logger = get_logger("audit_logs")
 
 
 class AuditLogResponse(BaseModel):
@@ -59,15 +61,15 @@ async def get_audit_logs(
         try:
             start_dt = datetime.fromisoformat(start_date.replace('Z', '+00:00'))
             query = query.filter(AuditLog.created_at >= start_dt)
-        except:
-            pass
+        except ValueError:
+            logger.warning("忽略无效的 start_date 查询参数: %r", start_date)
     
     if end_date:
         try:
             end_dt = datetime.fromisoformat(end_date.replace('Z', '+00:00'))
             query = query.filter(AuditLog.created_at <= end_dt)
-        except:
-            pass
+        except ValueError:
+            logger.warning("忽略无效的 end_date 查询参数: %r", end_date)
     
     # Get total count
     total = query.count()

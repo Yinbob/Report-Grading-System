@@ -21,26 +21,36 @@
 
 **补充说明**
 
-- **单文件大小**：接口内硬编码上限 **100MB**（与全局 `MAX_FILE_SIZE` 可能不同，以本接口校验为准）。
+- **单文件大小**：快检校验使用 **`settings.MAX_FILE_SIZE`**（`_validate_quick_check_file_bytes`），与 `config` / `.env` 中 **`MAX_FILE_SIZE`** 一致，**非**单独硬编码 100MB。
 - **正文截取**：若模板含「评阅人签字」等，会尝试从该标记后、并结合文件名中的题目定位正文起点；**失败则不再从固定页截断**，改为从第 **1** 页起的全文作为正文。**历史文档入库**（`/api/history-docs`）与快检共用 `parse_plagiarism_text_like_quick_check`（`quick_check.py`），保证 `text_content` 与快检比对用正文一致。
 - **历史文档列表**：通过 `get_cached_history_docs` 读取，带内存缓存（见下文「接口内常量」）。
+
+### 1b. `POST /api/quick-check/similarity-llm-only`（单文件 vs 历史库，纯大模型）
+
+与 **`/similarity`** 相同的表单字段：**`file`**、**`max_docs`**、**`exclude_doc_id`**（无 `use_vector` / `use_reranker` / `use_llm_judge`，不经混合流水线）。受 **`PLAGIARISM_LLM_ONLY_*`** 与 `LLMClient` 配置约束；若 `PLAGIARISM_LLM_ONLY_ENABLED=false` 则返回 403。
+
+另有 **`/similarity-llm-only/async`**：异步任务，轮询 **`GET /api/quick-check/task/{task_id}`**。
 
 ### 2. `POST /api/quick-check/similarity-batch`（多文件互查）
 
 
-| 参数              | 类型    | 必填  | 说明                                                             |
-| --------------- | ----- | --- | -------------------------------------------------------------- |
-| `files`         | 多文件   | 是   | 多个 Word 文档，两两或批量互查（流水线 `batch_mode`，不走指纹/向量索引，逻辑见 `pipeline`）。 |
-| `use_reranker`  | 布尔，可选 | 否   | 同上单文件；`null` 时用环境变量。                                           |
-| `use_llm_judge` | 布尔，可选 | 否   | 同上。                                                            |
+| 参数                   | 类型      | 必填 | 说明                                                                                                                                 |
+| -------------------- | ------- | -- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `files`              | 多文件     | 是  | 多个 Word 文档。                                                                                                                        |
+| `batch_compare_mode` | 字符串，可选 | 否  | `mutual`（默认）= 本批 **\(C_n^2\)** 无序两两互查；`vs_history` = 每篇分别与历史库比对。                                                                    |
+| `check_mode`         | 字符串，可选 | 否  | `mixed`（默认）或 `llm_only`（纯大模型查重）。                                                                                                  |
+| `use_vector`         | 布尔，可选   | 否  | 批量 **vs_history** 或与 `mutual`+混合流水线相关；`null` 时用 `PLAGIARISM_USE_VECTOR`。`llm_only` 时向量层不启用。                                      |
+| `use_reranker`       | 布尔，可选   | 否  | 同上单文件；`null` 时用环境变量。`llm_only` 时不走重排。                                                                                              |
+| `use_llm_judge`      | 布尔，可选   | 否  | 同上。`llm_only` 时每对由 `LLMJudge` 承担终审式判定，而非混合流水线里的「争议才终审」。                                                                              |
+| `max_docs`           | 整数，可选   | 否  | **仅**在 **`batch_compare_mode=vs_history`**（逐篇对历史库）时生效：限制每篇所拉取的历史条数；**`mutual` 两两互查时表单传入的 `max_docs` / `exclude_doc_id` 不参与互查逻辑**（异步 manifest 中同理）。 |
+| `exclude_doc_id`     | 整数，可选   | 否  | **仅 `vs_history`**：从对比列表中排除指定 `HistoryDocument.id`。                                                                                    |
 
-
-批量接口**没有** `max_docs` / `exclude_doc_id` / `use_vector`（互查不依赖历史库向量检索路径时由 `batch_mode` 控制）。
+**互查（`mutual` + `mixed`）流水线要点**：每对文档 \((A,B)\) 在循环中只枚举一次，但会对 **`run_pipeline_with_meta` 调用两次**（分别以 \(A\)、\(B\) 为 query），取两次相似度中的 **较高者** 作为该对最终结果并写入双方结果列表；片段字段按视角交换。互查可走 **`pairwise_in_memory`**：本批预计算嵌入、篇间 SimHash 粗筛，**与单篇快检一致**在指纹无同伴过线时仍继续向量+重排（非「只做字面」的简化互查）。
 
 ### 3. 其他相关接口（非查重核心，仅列参数名）
 
-- `POST /api/quick-check/score`：快速评分（LLM），参数以路由定义为准，与五层查重流水线独立。
 - `GET /api/quick-check/similarity/stream`：SSE 演示流，无查重表单参数。
+- `GET /api/quick-check/task/{task_id}`：异步任务状态；完成态可含 **`result`**、顶层 **`timing`**（含批量 **`batch_request_wall_seconds`** 等），与实现保持一致。
 
 ---
 
@@ -52,10 +62,7 @@
 | `executor`                              | `ThreadPoolExecutor(max_workers=4)` | 查重/解析在线程池执行，避免阻塞事件循环。                                                                                                                                   |
 | `_CACHE_TTL`                            | `300`（秒）                            | 历史文档列表内存缓存有效期。                                                                                                                                          |
 | `get_cached_history_docs(db, max_docs)` | Python 单独调用时默认 `max_docs=100`       | 快速查重路由把表单里的 `max_docs` **原样传入**：表单**不传或为空**时一般为 `None`，数据库查询**不加 limit**，即对比**全部**非空历史文档；仅当在代码里写 `get_cached_history_docs(db)` **省略第二参数**时，才会用默认 100 条。 |
-| 单文件 `MAX_SIZE`                          | `100 * 1024 * 1024`                 | 上传大小上限 100MB。                                                                                                                                           |
-
-
-> 注意：全局 `settings.MAX_FILE_SIZE`（如 10MB）用于其它上传场景；快速查重单接口单独使用 100MB 限制。
+| 快检上传体积上限                             | 见 `settings.MAX_FILE_SIZE`            | 单文件与批量解析路径均通过 **`_validate_quick_check_file_bytes`** 或批量内 `len(file_content) > MAX_FILE_SIZE` 校验，**与全局 `MAX_FILE_SIZE` 一致**。                                                                 |
 
 ---
 
@@ -100,6 +107,7 @@
 | `PLAGIARISM_RERANKER_PAIR_CACHE_MAX`                       | `8000`   | `(query_chunk, cand)` 对的得分 LRU 缓存条数；`0` 表示关闭。            |
 | `PLAGIARISM_RERANK_TIMEOUT_SECONDS`                        | `30`     | 重排相关超时（若被调用方使用）。                                         |
 | `FILE_PARSE_TIMEOUT`                                       | `30`     | 文件解析超时。                                                  |
+| `LLM_MAX_CONCURRENT_REQUESTS`                              | `8`      | **同一事件循环内** LLM HTTP 并发上限（`LLMClient` 信号量）；纯大模型查重在线程池内多次 `asyncio.run` 时每个循环各有一套上限。 |
 | `HF_HUB_CACHE` / `TRANSFORMERS_OFFLINE` / `HF_HUB_OFFLINE` | —        | HuggingFace 缓存与离线推理，影响模型加载。                              |
 
 
@@ -180,18 +188,39 @@
 
 ---
 
-## 五、批量互查专用（`batch_mode`）
+## 五、批量互查专用（`pairwise_in_memory` / `PLAGIARISM_BATCH_*`）
 
+快检 **`mutual`** 路径对每一对调用 `run_pipeline(..., batch_mode=False, pairwise_in_memory=True, ...)`：走完整指纹（篇间 SimHash）/向量/重排等逻辑，但**不**走 `pipeline.py` 里 **`batch_mode=True` → `_run_batch_pipeline`** 那条「仅重排+字面」的旧批量专用分支。
 
 | 变量名                                   | 默认值    | 说明                     |
 | ------------------------------------- | ------ | ---------------------- |
 | `PLAGIARISM_BATCH_RERANK_CHUNK_CHARS` | `1000` | 互查时把每篇文档切成多块作为重排候选的长度。 |
 | `PLAGIARISM_BATCH_RERANK_MAX_CHUNKS`  | `15`   | 每篇文档最多取多少块参与重排。        |
 
+其它与批量 Top-K、近重复聚类、补跑深度互查相关的项见 `config.py` 中 `PLAGIARISM_BATCH_*`、`PLAGIARISM_PAIRWISE_*`（如 `PLAGIARISM_BATCH_MUTUAL_TOP_K_PER_DOC`、`PLAGIARISM_PAIRWISE_MAX_DOC_CHUNKS_TO_SCORE` 等）。
 
 ---
 
-## 六、调参建议（简要）
+## 六、纯大模型查重（`check_mode=llm_only`）
+
+与混合流水线独立；实现见 `app/plagiarism/llm_only/pipeline.py`，终审提示词与混合第五层共用 `app/plagiarism/llm_judge/`（`quick_screen` 模式）。
+
+
+| 变量名                                   | 默认值（约） | 说明 |
+| --------------------------------------- | ----------- | ---- |
+| `PLAGIARISM_LLM_ONLY_ENABLED`           | `true`      | 是否启用纯大模型查重路径。 |
+| `PLAGIARISM_LLM_ONLY_MAX_COMPARISONS`   | `0`         | `0` = 不限制比对篇数（由快检对比范围决定）；`>0` 时最多比对该篇数。 |
+| `PLAGIARISM_LLM_ONLY_MAX_CHARS_PER_DOC` | `0`         | **`<=0`：单侧正文不截断，全文送入 LLM**；`>0`：单侧最多该字符数（且不少于 500，按句边界截断）。 |
+| `PLAGIARISM_LLM_ONLY_TIMEOUT_SECONDS`   | `120`       | 异步任务侧可选超时（若被调用方使用）。 |
+| `PLAGIARISM_LLM_ONLY_CONCURRENCY`       | `3`         | 线程池并发比对数，代码中限制在 `1～32`。 |
+| `PLAGIARISM_LLM_ONLY_MIN_INTERVAL_SECONDS` | `0.0`    | **全局**：两次实际发起 LLM 比对之间的最小间隔（秒）；`0` 表示不额外限速。 |
+| `PLAGIARISM_LLM_ONLY_PAIR_CACHE_MAX`    | `500`       | 同模型同文本对的 LRU 结果缓存条数。 |
+
+**批量互查 + `llm_only`**：每一无序对仍做 **正向、反向各一次** `run_llm_only_pipeline`（与混合互查对称），再取较高分合并展示。
+
+---
+
+## 七、调参建议（简要）
 
 1. **速度优先**：减小 `PLAGIARISM_RERANKER_MAX_CANDIDATES` / `HARD_CAP`、`PLAGIARISM_RERANKER_MAX_QUERY_CHUNKS`；适当提高 `PLAGIARISM_VECTOR_MIN_FOR_RERANK` 以跳过弱相关文档的重排；保持 `PLAGIARISM_RERANKER_PAIR_CACHE_MAX` > 0 以复用跨文档相同 query-段落对。
 2. **可解释性 / 少误报片段**：保持或略提高 `PLAGIARISM_EVIDENCE_MIN_FRAGMENT_LEX_DISPLAY`、`PLAGIARISM_EVIDENCE_MIN_PAIRWISE_SIM`、`PLAGIARISM_EVIDENCE_DIRECT_MIN_LEXPAIR`；必要时降低 `PLAGIARISM_EVIDENCE_RERANK_LEXICAL_BYPASS_SCORE`（更依赖字面）。
@@ -199,7 +228,7 @@
 
 ---
 
-## 七、同稿 / 自身再传（近重复短路）
+## 八、同稿 / 自身再传（近重复短路）
 
 | 变量名 | 默认值 | 说明 |
 |--------|--------|------|
@@ -210,8 +239,10 @@
 
 ---
 
-## 八、与《技术说明》文档的关系
+## 九、与主技术文档的关系
 
-- 架构、接口路径与流水线步骤见同目录下的 `quick_check_technical_doc.md`。
-- 本文档仅覆盖**参数与环境变量**；代码路径以 `app/plagiarism/pipeline.py`、`app/core/similarity/service.py`、`app/plagiarism/reranker/service.py` 为准。
+- 架构、接口路径与流水线步骤见 **`docs/系统技术文档.md`**（§2A.12.11 批量互查与 pairwise、§5.4 快检）。
+- 本文档仅覆盖**参数与环境变量**；代码路径以 `app/plagiarism/pipeline.py`、`app/api/quick_check.py`、`app/core/similarity/service.py`、`app/plagiarism/reranker/service.py`、`app/core/llm_integration/client.py` 为准。
+
+**LLM HTTP 客户端**：`LLMClient` 内共享 `httpx.AsyncClient` 按 **Python 事件循环** 分桶缓存；避免在线程池内多次 `asyncio.run` 复用已关闭循环上的客户端（`RuntimeError: Event loop is closed`）。应用退出时 `close_shared_httpx_client()` 关闭全部桶内客户端。
 

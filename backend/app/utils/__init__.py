@@ -17,15 +17,7 @@ from app.utils.error_handler import (
     handle_validation_exception,
     handle_generic_exception
 )
-from app.utils.common import (
-    safe_get_attr,
-    format_error_message,
-    paginate_query,
-    to_dict,
-    validate_required_fields,
-    safe_int,
-    safe_float
-)
+from app.utils.common import normalize_upload_basename
 from app.utils.path_validator import (
     validate_file_path,
     safe_read_file
@@ -51,15 +43,8 @@ __all__ = [
     "handle_validation_exception",
     "handle_generic_exception",
     # Common utilities
-    "safe_get_attr",
-    "format_error_message",
-    "paginate_query",
-    "to_dict",
-    "validate_required_fields",
-    "safe_int",
-    "safe_float",
+    "normalize_upload_basename",
     # Path validation
     "validate_file_path",
     "safe_read_file",
 ]
-

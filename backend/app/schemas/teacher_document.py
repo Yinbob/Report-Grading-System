@@ -16,7 +16,6 @@ class TeacherDocumentBase(BaseModel):
     course_name: Optional[str] = None
     student_id: Optional[str] = None
     student_name: Optional[str] = None
-    assignment_id: Optional[int] = None
 
 
 class TeacherDocumentCreate(TeacherDocumentBase):
@@ -26,6 +25,7 @@ class TeacherDocumentCreate(TeacherDocumentBase):
 
 class TeacherDocumentUpdate(BaseModel):
     """Schema for updating teacher document metadata"""
+    filename: Optional[str] = None
     title: Optional[str] = None
     author: Optional[str] = None
     page_count: Optional[int] = None
@@ -33,7 +33,6 @@ class TeacherDocumentUpdate(BaseModel):
     course_name: Optional[str] = None
     student_id: Optional[str] = None
     student_name: Optional[str] = None
-    assignment_id: Optional[int] = None
     custom_fields: Optional[Dict[str, Any]] = None
 
 

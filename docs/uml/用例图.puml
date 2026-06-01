@@ -1,0 +1,99 @@
+@startuml 辅助批改系统_教师用例图
+skinparam shadowing false
+skinparam packageStyle rectangle
+skinparam actorStyle awesome
+skinparam usecase {
+  BackgroundColor #FEFEFF
+  BorderColor #333333
+}
+skinparam rectangle {
+  BackgroundColor #F8F8F8
+  BorderColor #666666
+}
+
+title 基于大模型的综述报告辅助批改系统 — 教师用例图
+
+left to right direction
+
+actor "任课教师" as Teacher
+
+rectangle "辅助批改系统" {
+
+  package "报告文件管理" as PKG_FILE {
+    usecase "上传综述报告\n(.doc/.docx)" as UC_UPLOAD
+    usecase "批量上传报告" as UC_BATCH_UP
+    usecase "在线预览文档" as UC_PREVIEW
+    usecase "删除报告" as UC_DEL_DOC
+    usecase "查看上传列表与状态" as UC_LIST
+  }
+
+  package "智能批改引擎" as PKG_GRADE {
+    usecase "触发自动批改" as UC_AUTO
+    usecase "批量异步批改" as UC_BATCH_GRADE
+    usecase "查看批改进度" as UC_PROGRESS
+  }
+
+  package "人工复核工作台" as PKG_REVIEW {
+    usecase "复核AI评分与评语" as UC_REVIEW
+    usecase "修改分数与评语" as UC_EDIT_SCORE
+    usecase "导出PDF批改报告" as UC_EXPORT_PDF
+  }
+
+  package "规则与模型配置" as PKG_RULE {
+    usecase "管理评分规则\n(增删改/启停/优先级)" as UC_RULE_CRUD
+    usecase "从评分说明文件\n提取规则" as UC_RULE_FILE
+    usecase "规则测试" as UC_RULE_TEST
+    usecase "配置大模型连接\n(密钥/模型/激活)" as UC_LLM_CFG
+  }
+
+  package "查重检测" as PKG_PL {
+    usecase "发起查重任务\n(混合/纯LLM)" as UC_PL_START
+    usecase "查看查重进度与结果" as UC_PL_RESULT
+    usecase "维护历史语料库" as UC_PL_HIST
+    usecase "批量互查/对历史库比对" as UC_PL_BATCH
+  }
+
+  package "统计分析与导出" as PKG_STAT {
+    usecase "查看成绩统计图表" as UC_STAT_VIEW
+    usecase "导出CSV成绩表" as UC_CSV
+    usecase "批量打包下载\n(ZIP)" as UC_ZIP
+  }
+
+  package "系统支撑\n(可选列入图注)" as PKG_SYS {
+    usecase "登录系统" as UC_LOGIN
+    usecase "配置数据库连接" as UC_DB
+  }
+}
+
+Teacher --> UC_UPLOAD
+Teacher --> UC_BATCH_UP
+Teacher --> UC_PREVIEW
+Teacher --> UC_DEL_DOC
+Teacher --> UC_LIST
+
+Teacher --> UC_AUTO
+Teacher --> UC_BATCH_GRADE
+Teacher --> UC_PROGRESS
+
+Teacher --> UC_REVIEW
+Teacher --> UC_EDIT_SCORE
+Teacher --> UC_EXPORT_PDF
+
+Teacher --> UC_RULE_CRUD
+Teacher --> UC_RULE_FILE
+Teacher --> UC_RULE_TEST
+Teacher --> UC_LLM_CFG
+
+Teacher --> UC_PL_START
+Teacher --> UC_PL_RESULT
+Teacher --> UC_PL_HIST
+Teacher --> UC_PL_BATCH
+
+Teacher --> UC_STAT_VIEW
+Teacher --> UC_CSV
+Teacher --> UC_ZIP
+
+Teacher --> UC_LOGIN
+Teacher --> UC_DB
+
+@enduml

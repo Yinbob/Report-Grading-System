@@ -4,6 +4,7 @@ import { DownloadOutlined } from '@ant-design/icons'
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts'
 import api, { getErrorMessage } from '../../services/api'
 import dayjs from 'dayjs'
+import { formatApiDateTimeChina } from '../../utils/formatApiDateTime'
 
 const Analytics = () => {
   const [summary, setSummary] = useState(null)
@@ -64,7 +65,7 @@ const Analytics = () => {
         '学号': r.student_id,
         '课程': r.course_name,
         '总分': r.total_score || 0,
-        '批改时间': r.created_at ? dayjs(r.created_at).format('YYYY-MM-DD HH:mm') : '-'
+        '批改时间': formatApiDateTimeChina(r.created_at),
       })))
     } catch (error) {
       console.error('加载失败:', error)

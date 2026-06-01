@@ -135,21 +135,6 @@ const RuleConfig = () => {
     }
   }
 
-  const handleBatchPriorityUpdate = async () => {
-    try {
-      const updates = rules.map((rule, index) => ({
-        id: rule.id,
-        priority: rules.length - index  // 按当前顺序设置优先级
-      }))
-      await api.put('/grading-rules/batch-update-priority', updates)
-      message.success('批量更新优先级成功')
-      loadRules()
-    } catch (error) {
-      console.error('批量更新优先级失败:', error)
-      message.error('批量更新优先级失败')
-    }
-  }
-
   const handleMoveUp = async (index) => {
     if (index === 0) return
     const newRules = [...rules]
@@ -296,11 +281,6 @@ const RuleConfig = () => {
             onClick={() => setExtractModalVisible(true)}
           >
             从文件提取规则
-          </Button>
-          <Button
-            onClick={handleBatchPriorityUpdate}
-          >
-            按当前顺序更新优先级
           </Button>
           <Button
             type="primary"

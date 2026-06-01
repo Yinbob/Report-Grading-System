@@ -1,16 +1,15 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react'
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import { Upload, Button, Card, Tabs, message, Progress, Table, Typography, Divider, Space, Tag, Collapse, Alert, Select, Popconfirm, Switch, Tooltip, Segmented } from 'antd'
-import { UploadOutlined, FileTextOutlined, SearchOutlined, StarOutlined, DownloadOutlined, DatabaseOutlined, DeleteOutlined } from '@ant-design/icons'
+import { UploadOutlined, FileTextOutlined, SearchOutlined, DatabaseOutlined, DeleteOutlined } from '@ant-design/icons'
 import api, { getErrorMessage } from '../services/api'
+import { formatApiDateTimeChina } from '../utils/formatApiDateTime'
 import './QuickCheck.css'
 const { Title, Paragraph, Text } = Typography
-const { TabPane } = Tabs
 const { Panel } = Collapse
 
 const QuickCheck = () => {
   const [activeTab, setActiveTab] = useState('check')
   const [checkResult, setCheckResult] = useState(null)
-  const [scoreResult, setScoreResult] = useState(null)
   const [loading, setLoading] = useState(false)
   const [uploadProgress, setUploadProgress] = useState(0)
   const [uploadingFile, setUploadingFile] = useState(null)
@@ -20,6 +19,8 @@ const QuickCheck = () => {
   const [batchResults, setBatchResults] = useState(new Map())
   const [fileList, setFileList] = useState([])
   const [batchCompletedCount, setBatchCompletedCount] = useState(0)
+  /** 批量异步任务：与后端 progress_percent 一致（非「已完成文件数」） */
+  const [batchRunPercent, setBatchRunPercent] = useState(0)
   const [isBatchProcessing, setIsBatchProcessing] = useState(false) // 防止重复提交
   const [streamProgress, setStreamProgress] = useState(null) // 实时查重进度
   const [isCacheResult, setIsCacheResult] = useState(false) // 是否为缓存结果
@@ -32,12 +33,14 @@ const QuickCheck = () => {
   const [duplicateThreshold, setDuplicateThreshold] = useState(0.98)
   const [useVector, setUseVector] = useState(true)
   const [useReranker, setUseReranker] = useState(true)
-  const [useLLMJudge, setUseLLMJudge] = useState(true)
+  const [useLLMJudge, setUseLLMJudge] = useState(false)
   /** 单文件查重：混合流水线 vs 纯大模型独立路径 */
   const [plagiarismCheckMode, setPlagiarismCheckMode] = useState('mixed')
-  /** 纯大模型：异步任务 + 轮询（否则同步 POST similarity-llm-only） */
-  const [llmOnlyAsync, setLlmOnlyAsync] = useState(true)
+  /** 文件夹批量：mutual=本批两两互查；vs_history=每篇与历史库比对 */
+  const [batchCompareMode, setBatchCompareMode] = useState('mutual')
   const plagiarismTaskPollRef = useRef(null)
+  /** 每次开启新一轮 task 轮询时递增，用于丢弃上一轮的异步回调，避免重复 toast / 进度 */
+  const plagiarismPollSessionRef = useRef(0)
 
   // 目录上传时 antd Upload 的 onChange 会对每个文件触发一次：
   // 用防抖 + ref 锁确保一次选择文件夹只发起一次 /history-docs/batch 请求
@@ -49,6 +52,279 @@ const QuickCheck = () => {
   // 状态持久化key
   const BATCH_STATE_KEY = 'quick_check_batch_state'
   const SINGLE_RESULT_KEY = 'quick_check_single_result'
+  const PENDING_TASK_KEY = 'quick_check_pending_task'
+  const PENDING_TASK_MAX_AGE_MS = 2 * 60 * 60 * 1000
+
+  const clearPendingPlagiarismTask = () => {
+    try {
+      localStorage.removeItem(PENDING_TASK_KEY)
+    } catch (e) {
+      console.warn(e)
+    }
+  }
+
+  const savePendingPlagiarismTask = (payload) => {
+    try {
+      localStorage.setItem(
+        PENDING_TASK_KEY,
+        JSON.stringify({ ...payload, savedAt: Date.now() }),
+      )
+    } catch (e) {
+      console.warn('保存进行中的查重任务失败:', e)
+    }
+  }
+
+  const loadPendingPlagiarismTask = () => {
+    try {
+      const raw = localStorage.getItem(PENDING_TASK_KEY)
+      if (!raw) return null
+      const p = JSON.parse(raw)
+      if (!p.taskId) {
+        clearPendingPlagiarismTask()
+        return null
+      }
+      if (Date.now() - (p.savedAt || 0) > PENDING_TASK_MAX_AGE_MS) {
+        clearPendingPlagiarismTask()
+        return null
+      }
+      return p
+    } catch (e) {
+      console.warn(e)
+      clearPendingPlagiarismTask()
+      return null
+    }
+  }
+
+  const beginPlagiarismTaskPolling = useCallback((taskId, { silent = false, fileLabel = '', checkMode = 'mixed', kind = 'single', batchFileCount = 0 } = {}) => {
+    if (plagiarismTaskPollRef.current != null) {
+      clearInterval(plagiarismTaskPollRef.current)
+      plagiarismTaskPollRef.current = null
+    }
+
+    const session = ++plagiarismPollSessionRef.current
+    const guard = { terminal: false, inFlight: false }
+
+    const releaseCheckUi = () => {
+      if (silent) return
+      setLoading(false)
+      setUploadProgress(0)
+      setUploadingFile(null)
+      setStreamProgress(null)
+      if (kind === 'batch') {
+        setCurrentBatchFile(null)
+        setIsBatchProcessing(false)
+        setBatchRunPercent(0)
+      }
+    }
+
+    const stopInterval = () => {
+      if (plagiarismTaskPollRef.current != null) {
+        clearInterval(plagiarismTaskPollRef.current)
+        plagiarismTaskPollRef.current = null
+      }
+    }
+
+    const pollOnce = async () => {
+      if (session !== plagiarismPollSessionRef.current) return 'done'
+      if (guard.terminal) return 'done'
+      if (guard.inFlight) return 'continue'
+      guard.inFlight = true
+      let data
+      try {
+        try {
+          const res = await api.get(`/quick-check/task/${taskId}`, { timeout: 60000 })
+          data = res.data
+          if (session !== plagiarismPollSessionRef.current) return 'done'
+        } catch (err) {
+          if (err.response?.status === 404) {
+            if (session !== plagiarismPollSessionRef.current) return 'done'
+            guard.terminal = true
+            stopInterval()
+            clearPendingPlagiarismTask()
+            if (!silent) {
+              message.warning('查重任务已过期或不存在（可能已在服务端清理），请重新上传')
+              similarityBatchInFlightRef.current = false
+              setLoading(false)
+              setUploadProgress(0)
+              setUploadingFile(null)
+              setStreamProgress(null)
+              if (kind === 'batch') {
+                setIsBatchProcessing(false)
+                setCurrentBatchFile(null)
+                setBatchUploadCount(0)
+                setBatchCompletedCount(0)
+                setBatchRunPercent(0)
+              }
+            }
+            return 'failed'
+          }
+          throw err
+        }
+
+        const st = typeof data.status === 'string' ? data.status.toLowerCase() : data.status
+        if (st === 'completed') {
+          if (session !== plagiarismPollSessionRef.current) return 'done'
+          if (guard.terminal) return 'done'
+          guard.terminal = true
+          stopInterval()
+          clearPendingPlagiarismTask()
+          if (!silent) {
+            const r = data.result
+            const _looksLikeBatchFileEntry = (v) =>
+              v &&
+              typeof v === 'object' &&
+              typeof v.original_file === 'string' &&
+              Array.isArray(v.results)
+            const isBatchResult =
+              r &&
+              r.results &&
+              typeof r.results === 'object' &&
+              !Array.isArray(r.results) &&
+              Object.keys(r.results).length > 0 &&
+              _looksLikeBatchFileEntry(r.results[Object.keys(r.results)[0]])
+
+            if (isBatchResult) {
+              const resultsObj = r.results
+              const newResults = new Map()
+              Object.keys(resultsObj).forEach((k) => newResults.set(k, resultsObj[k]))
+              setBatchResults(newResults)
+              const n = batchFileCount || Object.keys(resultsObj).length
+              setBatchUploadCount(n)
+              setBatchCompletedCount(Object.keys(resultsObj).length)
+              setCurrentBatchFile(null)
+              setIsBatchProcessing(false)
+              setIsCacheResult(false)
+              setResultTimestamp(Date.now())
+              const plain = {}
+              newResults.forEach((v, k) => {
+                plain[k] = v
+              })
+              saveBatchState(
+                {
+                  isBatchProcessing: false,
+                  batchUploadCount: n,
+                  batchCompletedCount: Object.keys(resultsObj).length,
+                  currentBatchFile: '批量查重完成',
+                  batchResults: plain,
+                },
+                false,
+              )
+              if (r.failed_files?.length > 0) {
+                message.warning(
+                  `批量查重完成：${r.summary?.successful_files ?? Object.keys(resultsObj).length} 个成功，${r.failed_files.length} 个失败`,
+                )
+              } else {
+                message.success('批量查重完成')
+              }
+            } else if (r) {
+              setCheckResult(r)
+              try {
+                localStorage.setItem(
+                  SINGLE_RESULT_KEY,
+                  JSON.stringify({
+                    result: r,
+                    timestamp: Date.now(),
+                    activeTab: 'check',
+                  }),
+                )
+              } catch (e) {
+                console.warn(e)
+              }
+              if (checkMode === 'llm_only') {
+                message.success('纯大模型查重完成（异步，结果为模型推断，仅供参考）')
+              } else {
+                message.success('查重完成！')
+              }
+            } else {
+              message.warning('任务已完成但未返回结果')
+            }
+            releaseCheckUi()
+          }
+          return 'done'
+        }
+        if (st === 'failed') {
+          if (session !== plagiarismPollSessionRef.current) return 'done'
+          if (guard.terminal) return 'done'
+          guard.terminal = true
+          stopInterval()
+          clearPendingPlagiarismTask()
+          if (!silent) {
+            message.error(data.error || '异步查重任务失败')
+            if (kind === 'batch') {
+              setIsBatchProcessing(false)
+              setBatchUploadCount(0)
+              setBatchCompletedCount(0)
+              setBatchRunPercent(0)
+              setCurrentBatchFile(null)
+            }
+            releaseCheckUi()
+          }
+          return 'failed'
+        }
+
+        if (!silent) {
+          const pct = Math.min(100, Number(data.progress_percent) || 0)
+          if (kind === 'batch' && batchFileCount > 0) {
+            setBatchUploadCount(batchFileCount)
+            setBatchRunPercent(pct)
+            setCurrentBatchFile(data.progress_message || '批量查重…')
+          } else {
+            setStreamProgress({
+              progress: pct,
+              message: data.progress_message || '处理中…',
+              status: 'active',
+            })
+          }
+        }
+        return 'continue'
+      } finally {
+        guard.inFlight = false
+      }
+    }
+
+    return (async () => {
+      try {
+        const r0 = await pollOnce()
+        if (r0 === 'continue') {
+          plagiarismTaskPollRef.current = setInterval(() => {
+            void (async () => {
+              try {
+                await pollOnce()
+              } catch (err) {
+                if (!silent) {
+                  message.warning(
+                    `暂时拉取查重进度失败，几秒后会自动重试：${getErrorMessage(err, '网络异常')}`,
+                  )
+                  setStreamProgress((prev) =>
+                    prev
+                      ? { ...prev, status: 'active', message: `${prev.message || '处理中'}（进度拉取中断，重试中…）` }
+                      : null,
+                  )
+                }
+              }
+            })()
+          }, 3500)
+        }
+      } catch (err) {
+        if (!silent) {
+          message.warning(
+            `首次同步查重进度失败，已保留任务；将开始定时重试。${getErrorMessage(err, '')}`,
+          )
+          plagiarismTaskPollRef.current = setInterval(() => {
+            void (async () => {
+              try {
+                await pollOnce()
+              } catch (e) {
+                if (!silent) {
+                  message.warning(`进度拉取失败：${getErrorMessage(e, '请稍后重试')}`)
+                }
+              }
+            })()
+          }, 3500)
+        }
+      }
+    })()
+  }, [])
 
   // 状态持久化函数
   const saveBatchState = (state, isCache = false) => {
@@ -110,12 +386,12 @@ const QuickCheck = () => {
     localStorage.removeItem(BATCH_STATE_KEY)
   }
 
-  const saveSingleResult = (result) => {
+  const saveSingleResult = (result, forTab = null) => {
     try {
       localStorage.setItem(SINGLE_RESULT_KEY, JSON.stringify({
         result,
         timestamp: Date.now(),
-        activeTab
+        activeTab: forTab != null ? forTab : activeTab,
       }))
     } catch (e) {
       console.warn('保存单个结果失败:', e)
@@ -150,8 +426,11 @@ const QuickCheck = () => {
     }
   }, [activeTab])
 
-  // 组件加载时恢复状态
+  // 组件加载时恢复状态（进行中的异步查重由单独 effect 处理）
   useEffect(() => {
+    if (loadPendingPlagiarismTask()?.taskId) {
+      return
+    }
     // 恢复批量处理状态
     const batchState = loadBatchState()
     if (batchState) {
@@ -178,14 +457,50 @@ const QuickCheck = () => {
 
     // 恢复单个文件结果
     const singleResult = loadSingleResult()
-    if (singleResult) {
-      if (activeTab === 'check') {
-        setCheckResult(singleResult)
-      } else {
-        setScoreResult(singleResult)
-      }
+    if (singleResult && activeTab === 'check') {
+      setCheckResult(singleResult)
     }
   }, [activeTab])
+
+  // 刷新或从其他页面回到快检：恢复未结束的异步任务并继续轮询进度
+  useEffect(() => {
+    const pending = loadPendingPlagiarismTask()
+    if (!pending?.taskId) return
+    if (plagiarismTaskPollRef.current != null) return
+
+    if (pending.kind === 'batch') {
+      setActiveTab('check')
+      setUploadMode('batch')
+      setIsBatchProcessing(true)
+      setBatchUploadCount(pending.fileCount || 0)
+      setBatchCompletedCount(0)
+      setBatchResults(new Map())
+      setCurrentBatchFile('已恢复批量任务，正在同步进度…')
+      void beginPlagiarismTaskPolling(pending.taskId, {
+        silent: false,
+        kind: 'batch',
+        batchFileCount: pending.fileCount || 0,
+      })
+      return
+    }
+
+    const mode = pending.mode === 'llm_only' ? 'llm_only' : 'mixed'
+    setActiveTab('check')
+    setPlagiarismCheckMode(mode)
+    setUploadingFile(pending.filename || '查重任务')
+    setLoading(true)
+    setStreamProgress({
+      progress: 0,
+      message: '已恢复未完成任务，正在同步进度…',
+      status: 'active',
+    })
+    void beginPlagiarismTaskPolling(pending.taskId, {
+      silent: false,
+      fileLabel: pending.filename,
+      checkMode: mode,
+      kind: 'single',
+    })
+  }, [beginPlagiarismTaskPolling])
 
   useEffect(() => {
     return () => {
@@ -212,12 +527,14 @@ const QuickCheck = () => {
 
     // 只在非批量模式下设置loading状态
     if (!silent) {
+      setActiveTab('check')
       // 清理之前的批量状态，确保单个文件查重结果不被批量结果干扰
       setBatchResults(new Map())
       setBatchUploadCount(0)
       setBatchCompletedCount(0)
       setCurrentBatchFile(null)
       clearBatchState() // 清理本地存储的批量状态
+      clearPendingPlagiarismTask()
 
       setLoading(true)
       setUploadProgress(0)
@@ -225,14 +542,11 @@ const QuickCheck = () => {
       setStreamProgress({ progress: 0, message: '开始上传文件...', status: 'active' })
       message.info(
         plagiarismCheckMode === 'llm_only'
-          ? (llmOnlyAsync
-            ? `已提交纯大模型异步查重任务：${file.name}`
-            : `开始纯大模型查重（较慢、按篇调用 LLM）：${file.name}`)
+          ? `已提交纯大模型异步查重任务：${file.name}`
           : `开始上传文件：${file.name}`
       )
     }
 
-    let eventSource = null
     let deferLoadingReset = false
 
     try {
@@ -241,39 +555,11 @@ const QuickCheck = () => {
         plagiarismTaskPollRef.current = null
       }
 
-      const useAsyncLlm =
-        plagiarismCheckMode === 'llm_only' && llmOnlyAsync && !silent
+      const useAsyncLlm = plagiarismCheckMode === 'llm_only'
 
-      // 启动流式进度监听（纯大模型异步任务用轮询进度，不用 SSE）
-      if (!silent && !useAsyncLlm) {
-        eventSource = new EventSource(`${api.defaults.baseURL}/quick-check/similarity/stream`)
-
-        eventSource.onmessage = (event) => {
-          try {
-            const data = JSON.parse(event.data)
-            setStreamProgress({
-              progress: data.progress,
-              message: data.message,
-              status: data.status === 'error' ? 'exception' : data.status === 'completed' ? 'success' : 'active'
-            })
-          } catch (e) {
-            console.error('解析进度数据失败:', e)
-          }
-        }
-
-        eventSource.onerror = () => {
-          // 后端 SSE 在任务完成后会主动结束连接，浏览器可能触发 error 事件。
-          // 为避免控制台刷屏和误导，这里不再打印错误或修改状态，只关闭连接。
-          if (eventSource.readyState === EventSource.CLOSED) {
-            return
-          }
-          try {
-            eventSource.close()
-          } catch (_) {
-            // ignore
-          }
-        }
-      }
+      // 说明：混合模式的 /quick-check/similarity 为同步计算，
+      // 旧版 SSE 进度流与真实过程没有绑定，容易造成“伪进度”。
+      // 为避免误导，这里不再为 mixed 模式启动 SSE 进度监听。
 
       const formData = new FormData()
       formData.append('file', file)
@@ -285,8 +571,8 @@ const QuickCheck = () => {
       }
       const similarityUrl =
         plagiarismCheckMode === 'llm_only'
-          ? (useAsyncLlm ? '/quick-check/similarity-llm-only/async' : '/quick-check/similarity-llm-only')
-          : '/quick-check/similarity'
+          ? '/quick-check/similarity-llm-only/async'
+          : '/quick-check/similarity/async'
       if (plagiarismCheckMode === 'mixed') {
         formData.append('use_vector', String(!!useVector))
         formData.append('use_reranker', String(!!useReranker))
@@ -295,7 +581,7 @@ const QuickCheck = () => {
 
       const config = {
         headers: {},
-        timeout: useAsyncLlm ? 120000 : 900000, // 异步仅上传+建任务；同步最长 15 分钟
+        timeout: useAsyncLlm ? 120000 : 900000, // 纯大模型：仅上传+建任务；混合查重可较长
         onUploadProgress: (progressEvent) => {
           if (!silent && progressEvent.total) {
             const percentCompleted = Math.round((progressEvent.loaded * 100) / progressEvent.total)
@@ -311,12 +597,17 @@ const QuickCheck = () => {
 
       const response = await api.post(similarityUrl, formData, config)
 
-      if (useAsyncLlm) {
+      if (useAsyncLlm || plagiarismCheckMode === 'mixed') {
         const taskId = response.data?.task_id
         if (!taskId) {
           throw new Error('未返回 task_id')
         }
         deferLoadingReset = true
+        savePendingPlagiarismTask({
+          taskId,
+          mode: plagiarismCheckMode,
+          filename: file.name,
+        })
         if (!silent) {
           setStreamProgress({
             progress: 0,
@@ -325,78 +616,11 @@ const QuickCheck = () => {
           })
         }
 
-        const releaseCheckUi = () => {
-          if (silent) return
-          setLoading(false)
-          setUploadProgress(0)
-          setUploadingFile(null)
-          setTimeout(() => {
-            setStreamProgress(null)
-          }, 2000)
-        }
-
-        const pollOnce = async () => {
-          const { data } = await api.get(`/quick-check/task/${taskId}`, { timeout: 60000 })
-          if (!silent) {
-            setStreamProgress({
-              progress: Math.min(100, Number(data.progress_percent) || 0),
-              message: data.progress_message || '处理中…',
-              status: 'active',
-            })
-          }
-          if (data.status === 'completed') {
-            if (plagiarismTaskPollRef.current != null) {
-              clearInterval(plagiarismTaskPollRef.current)
-              plagiarismTaskPollRef.current = null
-            }
-            if (!silent) {
-              if (data.result) {
-                setCheckResult(data.result)
-                saveSingleResult(data.result)
-                message.success('纯大模型查重完成（异步，结果为模型推断，仅供参考）')
-              } else {
-                message.warning('任务已完成但未返回结果')
-              }
-              setStreamProgress({ progress: 100, message: '查重完成！', status: 'success' })
-              releaseCheckUi()
-            }
-            return 'done'
-          }
-          if (data.status === 'failed') {
-            if (plagiarismTaskPollRef.current != null) {
-              clearInterval(plagiarismTaskPollRef.current)
-              plagiarismTaskPollRef.current = null
-            }
-            if (!silent) {
-              message.error(data.error || '异步查重任务失败')
-              setStreamProgress((prev) => prev ? { ...prev, status: 'exception', message: '任务失败' } : null)
-              releaseCheckUi()
-            }
-            return 'failed'
-          }
-          return 'continue'
-        }
-
-        const r0 = await pollOnce()
-        if (r0 === 'continue') {
-          plagiarismTaskPollRef.current = setInterval(() => {
-            void (async () => {
-              try {
-                await pollOnce()
-              } catch (err) {
-                if (plagiarismTaskPollRef.current != null) {
-                  clearInterval(plagiarismTaskPollRef.current)
-                  plagiarismTaskPollRef.current = null
-                }
-                if (!silent) {
-                  message.error(`轮询失败：${getErrorMessage(err, '请稍后重试')}`)
-                  setStreamProgress((prev) => prev ? { ...prev, status: 'exception', message: '轮询失败' } : null)
-                  releaseCheckUi()
-                }
-              }
-            })()
-          }, 1500)
-        }
+        await beginPlagiarismTaskPolling(taskId, {
+          silent,
+          fileLabel: file.name,
+          checkMode: plagiarismCheckMode,
+        })
 
         return response.data
       }
@@ -412,7 +636,6 @@ const QuickCheck = () => {
           }
           message.success('查重完成！')
         }
-        setStreamProgress({ progress: 100, message: '查重完成！', status: 'success' })
         saveSingleResult(response.data)
       }
 
@@ -424,11 +647,12 @@ const QuickCheck = () => {
         plagiarismTaskPollRef.current = null
       }
       if (!silent) {
-        setStreamProgress(prev => prev ? { ...prev, status: 'exception', message: '查重失败' } : { progress: 0, message: '查重失败', status: 'exception' })
+        clearPendingPlagiarismTask()
         message.error(`查重失败：${getErrorMessage(error, '请稍后重试')}`)
         setLoading(false)
         setUploadProgress(0)
         setUploadingFile(null)
+        setStreamProgress(null)
       }
       return null
     } finally {
@@ -436,79 +660,7 @@ const QuickCheck = () => {
         setLoading(false)
         setUploadProgress(0)
         setUploadingFile(null)
-        setTimeout(() => {
-          setStreamProgress(null)
-        }, 2000)
-      }
-      if (eventSource) {
-        eventSource.close()
-      }
-    }
-  }
-
-  const handleScoreDocument = async (file, silent = false) => {
-    // 检查文件类型
-    const isWordFile = file.name.toLowerCase().endsWith('.doc') || file.name.toLowerCase().endsWith('.docx')
-    if (!isWordFile) {
-      if (!silent) message.error('只支持上传.doc和.docx格式的Word文档！')
-      return null
-    }
-
-    const isLt100M = file.size / 1024 / 1024 < 100
-    if (!isLt100M) {
-      if (!silent) message.error('文档大小不能超过100MB！')
-      return null
-    }
-    
-    // 只在非批量模式下设置loading状态
-    if (!silent) {
-      // 清理之前的批量状态，确保评分结果不被批量结果干扰
-      setBatchResults(new Map())
-      setBatchUploadCount(0)
-      setBatchCompletedCount(0)
-      setCurrentBatchFile(null)
-      clearBatchState() // 清理本地存储的批量状态
-
-      setLoading(true)
-      setUploadProgress(0)
-      setUploadingFile(file.name)
-      message.info(`开始上传文件进行评分：${file.name}`)
-    }
-    
-    try {
-      const formData = new FormData()
-      formData.append('file', file)
-      
-      const config = {
-        headers: {},
-        timeout: 300000, // 评分操作可能需要较长时间，设置为5分钟
-        onUploadProgress: (progressEvent) => {
-          if (!silent && progressEvent.total) {
-            const percentCompleted = Math.round((progressEvent.loaded * 100) / progressEvent.total)
-            setUploadProgress(percentCompleted)
-          }
-        },
-      }
-      
-      const response = await api.post('/quick-check/score', formData, config)
-      if (!silent) {
-        setScoreResult(response.data.score_result)
-        message.success('评分完成！')
-        // 保存结果到本地存储
-        saveSingleResult(response.data.score_result)
-      }
-      return response.data
-    } catch (error) {
-      console.error('评分失败:', error)
-      if (!silent) {
-        message.error(`评分失败：${getErrorMessage(error, '请稍后重试')}`)
-      }
-      return null
-    } finally {
-      if (!silent) {
-        setLoading(false)
-        setUploadProgress(0)
-        setUploadingFile(null)
+        setStreamProgress(null)
       }
     }
   }
@@ -629,6 +781,7 @@ const QuickCheck = () => {
       // 清理之前的单个文件状态，确保批量查重结果不被单个文件结果干扰
       setCheckResult(null)
       clearSingleResult()
+      clearPendingPlagiarismTask()
 
       // 发起新请求时清除缓存标记
       setIsCacheResult(false)
@@ -638,267 +791,69 @@ const QuickCheck = () => {
       setBatchUploadCount(wordFiles.length)
       setBatchResults(new Map())
       setBatchCompletedCount(0)
-      setCurrentBatchFile('正在批量查重...')
+      setBatchRunPercent(0)
+      setCurrentBatchFile('正在提交批量查重任务…')
 
-      // 保存初始状态
       saveBatchState({
         isBatchProcessing: true,
         batchUploadCount: wordFiles.length,
         batchCompletedCount: 0,
-        currentBatchFile: '正在批量查重...',
-        batchResults: {}
+        currentBatchFile: '正在提交批量查重任务…',
+        batchResults: {},
       }, false)
 
       try {
         const formData = new FormData()
-        wordFiles.forEach(file => {
+        wordFiles.forEach((file) => {
           formData.append('files', file)
         })
-        // 批量互查不走“向量召回”，这里只控制重排/LLM 两层
+        formData.append('check_mode', plagiarismCheckMode)
+        formData.append('use_vector', String(!!useVector))
         formData.append('use_reranker', String(!!useReranker))
         formData.append('use_llm_judge', String(!!useLLMJudge))
-        
-        console.log(`开始批量查重，文件数量: ${wordFiles.length}`)
-        
-        const response = await api.post('/quick-check/similarity-batch', formData, {
-          headers: {
-            'Content-Type': 'multipart/form-data',
-          },
-          timeout: 600000, // 批量查重可能需要更长时间，设置为10分钟
+        formData.append('batch_compare_mode', batchCompareMode)
+        if (batchCompareMode === 'vs_history' && maxDocs !== '' && maxDocs != null) {
+          formData.append('max_docs', String(maxDocs))
+        }
+
+        const response = await api.post('/quick-check/similarity-batch/async', formData, {
+          headers: { 'Content-Type': 'multipart/form-data' },
+          timeout: 120000,
           maxContentLength: Infinity,
           maxBodyLength: Infinity,
-          onUploadProgress: (progressEvent) => {
-            if (progressEvent.total) {
-              const percentCompleted = Math.round((progressEvent.loaded * 100) / progressEvent.total)
-              console.log(`上传进度: ${percentCompleted}%`)
-            }
-          },
         })
-        
-        console.log('批量查重响应:', response.data)
 
-        // 处理批量查重结果
-        const responseData = response.data
-        if (!responseData || typeof responseData !== 'object') {
-          throw new Error('返回结果格式错误')
+        const taskId = response.data?.task_id
+        if (!taskId) {
+          throw new Error('未返回 task_id')
         }
 
-        console.log('responseData结构:', {
-          hasResults: !!responseData.results,
-          resultsKeys: responseData.results ? Object.keys(responseData.results) : null,
-          resultsType: typeof responseData.results,
-          failedFiles: responseData.failed_files?.length || 0
+        savePendingPlagiarismTask({
+          taskId,
+          kind: 'batch',
+          fileCount: wordFiles.length,
         })
 
-        // 检查是否有失败的文件
-        if (responseData.failed_files && responseData.failed_files.length > 0) {
-          const failedCount = responseData.failed_files.length
-          const successfulCount = responseData.summary?.successful_files || 0
-          message.warning(`${successfulCount}个文件处理成功，${failedCount}个文件处理失败`)
-
-          // 显示失败文件详情
-          console.warn('处理失败的文件:', responseData.failed_files)
-          responseData.failed_files.forEach(failed => {
-            console.warn(`文件: ${failed.filename}, 原因: ${failed.reason}`)
-          })
-        }
-
-        const results = responseData.results || responseData
-        console.log('results对象:', results)
-        const newResults = new Map()
-        Object.keys(results).forEach(filename => {
-          console.log(`处理文件: ${filename}`, results[filename])
-          newResults.set(filename, results[filename])
+        await beginPlagiarismTaskPolling(taskId, {
+          silent: false,
+          kind: 'batch',
+          batchFileCount: wordFiles.length,
         })
-        console.log('newResults Map大小:', newResults.size)
-        
-        setBatchResults(newResults)
-        setBatchCompletedCount(wordFiles.length)
-        setCurrentBatchFile('批量查重完成')
-        setIsBatchProcessing(false)  // 确保处理状态为false
-        setIsCacheResult(false)  // 标记为最新结果
-        setResultTimestamp(Date.now())  // 设置结果时间戳
-
-        console.log('批量查重完成 - 设置状态:', {
-          batchResultsSize: newResults.size,
-          batchCompletedCount: wordFiles.length,
-          batchUploadCount: wordFiles.length,
-          isBatchProcessing: false,
-          isCacheResult: false,
-          uploadMode: 'batch',
-          activeTab: 'check'
-        })
-
-        // 确认状态设置生效
-        setTimeout(() => {
-          console.log('状态设置后确认:', {
-            currentBatchResultsSize: batchResults.size,
-            currentBatchCompletedCount: batchCompletedCount,
-            currentBatchUploadCount: batchUploadCount,
-            currentIsBatchProcessing: isBatchProcessing,
-            currentUploadMode: uploadMode,
-            currentActiveTab: activeTab
-          })
-        }, 100)
-
-        // 保存完成状态
-        const resultsObj = {}
-        newResults.forEach((value, key) => {
-          resultsObj[key] = value
-        })
-        saveBatchState({
-          isBatchProcessing: false,
-          batchUploadCount: wordFiles.length,
-          batchCompletedCount: wordFiles.length,
-          currentBatchFile: '批量查重完成',
-          batchResults: resultsObj
-        })
-
-        // 延迟清理进度显示状态，让用户看到完成状态
-        setTimeout(() => {
-          console.log('清理进度状态')
-          setBatchUploadCount(0)
-          setBatchCompletedCount(0)
-          setCurrentBatchFile(null)
-        }, 2000)
-
       } catch (error) {
         console.error('批量查重失败:', error)
         setCurrentBatchFile(null)
         const errorMsg = getErrorMessage(error, '请稍后重试')
-        console.error('错误详情:', errorMsg)
         message.error(`批量查重失败：${errorMsg}`)
-        // 重置状态并清理本地存储
         setBatchUploadCount(0)
         setBatchResults(new Map())
         setBatchCompletedCount(0)
+        setBatchRunPercent(0)
         setIsBatchProcessing(false)
         clearBatchState()
+        clearPendingPlagiarismTask()
       } finally {
-        // finally块中不再重复设置状态，因为已经在try/catch中处理了
-        // 这里只确保isBatchProcessing为false
-        setIsBatchProcessing(false)
         similarityBatchInFlightRef.current = false
       }
-    } else {
-      // 批量评分：仍然使用逐个处理的方式
-      setBatchUploadCount(wordFiles.length)
-      setBatchResults(new Map())
-      setBatchCompletedCount(0)
-      setIsBatchProcessing(true)
-
-      // 保存初始状态
-      saveBatchState({
-        isBatchProcessing: true,
-        batchUploadCount: wordFiles.length,
-        batchCompletedCount: 0,
-        currentBatchFile: '正在批量评分...',
-        batchResults: {}
-      })
-      
-      // 限制并发数量，避免同时发送太多请求导致超时
-      const CONCURRENT_LIMIT = 2 // 同时最多处理2个文件
-      let currentIndex = 0
-      
-      const processBatch = async () => {
-        const promises = []
-        
-        // 创建并发任务
-        for (let i = 0; i < CONCURRENT_LIMIT && currentIndex < wordFiles.length; i++) {
-          const file = wordFiles[currentIndex]
-          currentIndex++
-          
-          setCurrentBatchFile(file.name)
-          
-          const promise = (async () => {
-            try {
-              const result = await handleScoreDocument(file, true)
-              
-              if (result) {
-                setBatchResults(prev => {
-                  const newMap = new Map(prev)
-                  newMap.set(file.name, result)
-                  setBatchCompletedCount(newMap.size)
-                  return newMap
-                })
-              } else {
-                setBatchCompletedCount(prev => prev + 1)
-              }
-              return { success: true, filename: file.name }
-            } catch (error) {
-              console.error(`处理文件 ${file.name} 失败:`, error)
-              setBatchCompletedCount(prev => prev + 1)
-              return { success: false, filename: file.name, error }
-            }
-          })()
-          
-          promises.push(promise)
-        }
-        
-        // 等待当前批次完成
-        if (promises.length > 0) {
-          await Promise.all(promises)
-        }
-        
-        // 如果还有文件需要处理，继续处理下一批
-        if (currentIndex < wordFiles.length) {
-          await processBatch()
-        } else {
-          setCurrentBatchFile('所有文件处理完成')
-          setIsBatchProcessing(false)
-
-          // 保存完成状态
-          const finalResults = {}
-          batchResults.forEach((value, key) => {
-            finalResults[key] = value
-          })
-          saveBatchState({
-            isBatchProcessing: false,
-            batchUploadCount: wordFiles.length,
-            batchCompletedCount: wordFiles.length,
-            currentBatchFile: '所有文件处理完成',
-            batchResults: finalResults
-          })
-
-          // 延迟清理进度显示状态，让用户看到完成状态
-          setTimeout(() => {
-            setBatchUploadCount(0)
-            setBatchCompletedCount(0)
-            setCurrentBatchFile(null)
-          }, 2000)
-        }
-      }
-      
-      await processBatch()
-    }
-  }
-
-  const handleExportScore = async () => {
-    if (!scoreResult) {
-      message.warning('没有可导出的评分结果')
-      return
-    }
-    
-    try {
-      const response = await api.post('/export/score-result', {
-        filename: uploadingFile || '评分结果',
-        score_result: scoreResult
-      }, {
-        responseType: 'blob'
-      })
-      
-      const url = window.URL.createObjectURL(new Blob([response.data]))
-      const link = document.createElement('a')
-      link.href = url
-      link.setAttribute('download', `${uploadingFile || '评分结果'}_评分结果.docx`)
-      document.body.appendChild(link)
-      link.click()
-      link.remove()
-      window.URL.revokeObjectURL(url)
-      message.success('导出成功！')
-    } catch (error) {
-      console.error('导出失败:', error)
-      message.error('导出失败：' + getErrorMessage(error))
     }
   }
 
@@ -973,11 +928,70 @@ const QuickCheck = () => {
     return cols
   }, [checkResult?.pipeline_meta?.mode])
 
+  const showGlobalSingleFileProgress =
+    Boolean(streamProgress) || Boolean(uploadingFile && loading)
+
   return (
     <div className="quick-check-container">
-        <Tabs activeKey={activeTab} onChange={setActiveTab} className="quick-check-tabs">
-          <TabPane tab={<><SearchOutlined /> 文档查重</>} key="check">
-            <Card title="文档查重" bordered={false}>
+        {showGlobalSingleFileProgress && (
+          <Card size="small" variant="outlined" style={{ marginBottom: 16 }} title="单文件查重进度">
+            {uploadingFile && loading && (
+              <div style={{ marginBottom: streamProgress ? 12 : 0 }}>
+                <Text>正在上传: {uploadingFile}</Text>
+                <Progress percent={uploadProgress} status="active" />
+              </div>
+            )}
+            {streamProgress && (
+              <div>
+                <Text type="secondary">查重进度: {streamProgress.message}</Text>
+                <Progress
+                  percent={streamProgress.progress}
+                  status={streamProgress.status}
+                  style={{ marginTop: 5 }}
+                />
+              </div>
+            )}
+          </Card>
+        )}
+
+        {isBatchProcessing && batchUploadCount > 0 && (
+          <Card size="small" variant="outlined" style={{ marginBottom: 16 }} title="批量查重进度">
+            <Space direction="vertical" style={{ width: '100%' }}>
+              <div>
+                <Text type="secondary">总文件数：{batchUploadCount}</Text>
+                <br />
+                <Text type="secondary">含解析、BGE 预计算与互查；百分比不是「已处理文件数」。</Text>
+                {currentBatchFile && (
+                  <>
+                    <br />
+                    <Text type="secondary">当前阶段：{currentBatchFile}</Text>
+                  </>
+                )}
+              </div>
+              <Progress
+                percent={Math.min(100, Math.round(batchRunPercent))}
+                status="active"
+                format={(p) => `${p}%`}
+              />
+            </Space>
+          </Card>
+        )}
+
+        <Tabs
+          activeKey={activeTab}
+          onChange={setActiveTab}
+          className="quick-check-tabs"
+          destroyOnHidden={false}
+          items={[
+            {
+              key: 'check',
+              label: (
+                <>
+                  <SearchOutlined /> 文档查重
+                </>
+              ),
+              children: (
+            <Card title="文档查重" variant="borderless">
               <Alert
                 message="提示"
                 description="上传Word文档，系统将与历史文档库进行比对查重。支持单个文件或批量文件夹上传。"
@@ -1006,77 +1020,93 @@ const QuickCheck = () => {
               />
               
               <div style={{ marginBottom: 20 }}>
-                <Space>
-                  <Button 
-                    type={uploadMode === 'single' ? 'primary' : 'default'}
-                    onClick={() => setUploadMode('single')}
-                  >
-                    单个文件上传
-                  </Button>
-                  <Button 
-                    type={uploadMode === 'batch' ? 'primary' : 'default'}
-                    onClick={() => setUploadMode('batch')}
-                  >
-                    文件夹批量上传
-                  </Button>
-                  {uploadMode === 'single' && (
-                    <>
-                      <Tooltip title="混合：指纹+向量+重排+可选 LLM 终审。纯大模型：仅按篇调用 LLM，不跑向量/重排；受环境变量篇数与字数上限约束，更慢、更耗 token。">
-                        <Segmented
-                          size="small"
-                          value={plagiarismCheckMode}
-                          onChange={setPlagiarismCheckMode}
-                          options={[
-                            { value: 'mixed', label: '混合查重' },
-                            { value: 'llm_only', label: '纯大模型' },
-                          ]}
-                        />
-                      </Tooltip>
-                      {plagiarismCheckMode === 'llm_only' && (
-                        <Tooltip title="开启：提交后台任务并轮询进度（可关 SSE 假进度）。关闭：单次请求长连接等待直至算完。">
-                          <span style={{ marginLeft: 8 }}>
-                            异步任务 <Switch size="small" checked={llmOnlyAsync} onChange={setLlmOnlyAsync} />
-                          </span>
-                        </Tooltip>
-                      )}
-                      <span style={{ marginLeft: 8 }}>对比范围：</span>
-                      <Select
-                        value={maxDocs}
-                        placeholder="全部历史文档"
-                        style={{ width: 160 }}
-                        onChange={(v) => setMaxDocs(v ?? '')}
+                <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+                  <Space wrap align="center">
+                    <Tooltip title="单文件：与历史库比对。文件夹批量可选「本批两两互查」或「每篇对历史库」；两两互查时混合模式不跑全库向量，仍按开关走重排与 LLM 终审。纯大模型：逐篇或逐对 LLM 判定。">
+                      <Segmented
+                        size="small"
+                        value={plagiarismCheckMode}
+                        onChange={setPlagiarismCheckMode}
                         options={[
-                          { value: '', label: '全部' },
-                          { value: 50, label: '最近50条' },
-                          { value: 100, label: '最近100条' },
-                          { value: 200, label: '最近200条' },
-                          { value: 500, label: '最近500条' },
-                          { value: 1000, label: '最近1000条' },
+                          { value: 'mixed', label: '混合查重' },
+                          { value: 'llm_only', label: '纯大模型' },
                         ]}
                       />
-                      {plagiarismCheckMode === 'mixed' && (
-                        <>
-                          <span style={{ marginLeft: 12 }}>启用层：</span>
-                          <Tooltip title="语义查重层 = 向量召回（Faiss/Embedding） + 重排精排（CrossEncoder）。关闭后将直接走文本相似度回退，速度快但效果弱。">
-                            <span>
-                              语义查重层 <Switch size="small" checked={useVector && useReranker} onChange={(v) => {
-                                setUseVector(v)
-                                setUseReranker(v)
-                                if (!v) {
-                                  setUseLLMJudge(false)
-                                }
-                              }} />
-                            </span>
-                          </Tooltip>
-                          <Tooltip title="LLM语义终审。依赖语义查重层；使用系统中启用的模型配置（user_id=1）。">
-                            <span style={{ marginLeft: 8 }}>
-                              LLM语义终审 <Switch size="small" checked={useLLMJudge} disabled={!useVector || !useReranker} onChange={setUseLLMJudge} />
-                            </span>
-                          </Tooltip>
-                        </>
-                      )}
-                    </>
-                  )}
+                    </Tooltip>
+                    {plagiarismCheckMode === 'mixed' && (
+                      <>
+                        <span>启用层：</span>
+                        <Tooltip title="语义查重层 = 对互查文档切块 + 重排（CrossEncoder）；批量互查不查历史库向量索引。关闭后走文本相似度回退。">
+                          <span>
+                            语义查重层 <Switch size="small" checked={useVector && useReranker} onChange={(v) => {
+                              setUseVector(v)
+                              setUseReranker(v)
+                              if (!v) {
+                                setUseLLMJudge(false)
+                              }
+                            }} />
+                          </span>
+                        </Tooltip>
+                        <Tooltip title="LLM语义终审。依赖语义查重层；使用系统中启用的模型配置（user_id=1）。">
+                          <span style={{ marginLeft: 8 }}>
+                            LLM语义终审 <Switch size="small" checked={useLLMJudge} disabled={!useVector || !useReranker} onChange={setUseLLMJudge} />
+                          </span>
+                        </Tooltip>
+                      </>
+                    )}
+                  </Space>
+                  <Space wrap align="center">
+                    <Button
+                      type={uploadMode === 'single' ? 'primary' : 'default'}
+                      onClick={() => setUploadMode('single')}
+                    >
+                      单个文件上传
+                    </Button>
+                    <Button
+                      type={uploadMode === 'batch' ? 'primary' : 'default'}
+                      onClick={() => setUploadMode('batch')}
+                    >
+                      文件夹批量上传
+                    </Button>
+                    {uploadMode === 'batch' && (
+                      <Segmented
+                        size="small"
+                        value={batchCompareMode}
+                        onChange={setBatchCompareMode}
+                        options={[
+                          { value: 'mutual', label: '本批两两互查' },
+                          { value: 'vs_history', label: '逐篇对历史库' },
+                        ]}
+                      />
+                    )}
+                    {(uploadMode === 'single' || (uploadMode === 'batch' && batchCompareMode === 'vs_history')) && (
+                      <>
+                        <Tooltip
+                          title={
+                            plagiarismCheckMode === 'llm_only'
+                              ? '纯大模型查重：实际逐篇 LLM 比对数量与此处一致；选「全部」即对历史库中拉取到的全部候选比对。若需在服务端再加一道篇数上限，可配置环境变量 PLAGIARISM_LLM_ONLY_MAX_COMPARISONS（>0 时生效）。'
+                              : '从历史库取多少条文档参与查重；选「全部」不限制条数。'
+                          }
+                        >
+                          <span>对比范围：</span>
+                        </Tooltip>
+                        <Select
+                          value={maxDocs}
+                          placeholder="全部历史文档"
+                          style={{ width: 160 }}
+                          onChange={(v) => setMaxDocs(v ?? '')}
+                          options={[
+                            { value: '', label: '全部' },
+                            { value: 50, label: '最近50条' },
+                            { value: 100, label: '最近100条' },
+                            { value: 200, label: '最近200条' },
+                            { value: 500, label: '最近500条' },
+                            { value: 1000, label: '最近1000条' },
+                          ]}
+                        />
+                      </>
+                    )}
+                  </Space>
                 </Space>
               </div>
               
@@ -1140,50 +1170,8 @@ const QuickCheck = () => {
                   只支持上传.doc和.docx格式的Word文档，单个文件大小不超过 100MB
                 </p>
               </Upload>
-              
-              {uploadingFile && (
-                <div style={{ marginTop: 20 }}>
-                  <Text>正在上传: {uploadingFile}</Text>
-                  <Progress percent={uploadProgress} status="active" />
-                </div>
-              )}
 
-              {streamProgress && (
-                <div style={{ marginTop: 10 }}>
-                  <Text type="secondary">查重进度: {streamProgress.message}</Text>
-                  <Progress
-                    percent={streamProgress.progress}
-                    status={streamProgress.status}
-                    style={{ marginTop: 5 }}
-                  />
-                </div>
-              )}
-
-              {batchUploadCount > 0 && (
-                <div style={{ marginTop: 20 }}>
-                  <Space direction="vertical" style={{ width: '100%' }}>
-                    <div>
-                      <Text strong>批量处理进度</Text>
-                    </div>
-                    <div>
-                      <Text type="secondary">总文件数：{batchUploadCount}</Text>
-                      <br />
-                      <Text type="secondary">已完成：{batchCompletedCount} / {batchUploadCount}</Text>
-                      {currentBatchFile && (
-                        <>
-                          <br />
-                          <Text type="secondary">当前处理：{currentBatchFile}</Text>
-                        </>
-                      )}
-                    </div>
-                    <Progress 
-                      percent={batchUploadCount > 0 ? Math.round((batchCompletedCount / batchUploadCount) * 100) : 0} 
-                      status={batchCompletedCount >= batchUploadCount ? "success" : "active"}
-                      format={(percent) => `${percent}%`}
-                    />
-                  </Space>
-                </div>
-              )}
+              {/* 单文件 / 批量进度已固定在 Tabs 上方，切换「历史文档库」或侧边栏其他菜单时仍可看到 */}
 
               {/* 单个文件查重结果 */}
               {checkResult && uploadMode === 'single' && (
@@ -1295,35 +1283,9 @@ const QuickCheck = () => {
 
               {/* 批量查重结果 */}
               {(() => {
-                // 检查是否应该显示批量结果
                 const isCheckTab = activeTab === 'check'
                 const hasResults = batchResults.size > 0
-                const isCompleted = batchCompletedCount >= batchUploadCount || (!isBatchProcessing && batchResults.size > 0)
-
-                const shouldShow = isCheckTab && hasResults && isCompleted
-
-                console.log('批量结果显示条件:', {
-                  activeTab,
-                  isCheckTab,
-                  uploadMode,
-                  batchResultsSize: batchResults.size,
-                  batchCompletedCount,
-                  batchUploadCount,
-                  isBatchProcessing,
-                  isCompleted,
-                  shouldShow,
-                  batchResultsKeys: Array.from(batchResults.keys())
-                })
-
-                // 如果有批量结果但条件不满足，强制显示用于调试
-                if (isCheckTab && hasResults && !shouldShow) {
-                  console.warn('批量结果存在但条件不满足，强制显示:', {
-                    batchCompletedCount,
-                    batchUploadCount,
-                    isBatchProcessing
-                  })
-                  return true
-                }
+                const shouldShow = isCheckTab && hasResults && !isBatchProcessing
 
                 return shouldShow
               })() && (
@@ -1342,7 +1304,7 @@ const QuickCheck = () => {
                         <Tag color="blue">共处理 {batchResults.size} 个文件</Tag>
                         {resultTimestamp && (
                           <Text type="secondary" style={{ fontSize: '12px' }}>
-                            {new Date(resultTimestamp).toLocaleString()}
+                            {formatApiDateTimeChina(resultTimestamp)}
                           </Text>
                         )}
                         {isCacheResult && (
@@ -1448,10 +1410,17 @@ const QuickCheck = () => {
                 </div>
               )}
             </Card>
-          </TabPane>
-
-          <TabPane tab={<><DatabaseOutlined /> 历史文档库</>} key="history">
-            <Card title="历史文档库" bordered={false}>
+              ),
+            },
+            {
+              key: 'history',
+              label: (
+                <>
+                  <DatabaseOutlined /> 历史文档库
+                </>
+              ),
+              children: (
+            <Card title="历史文档库" variant="borderless">
               <Alert
                 message="提示"
                 description="上传文档到历史库后，单文件查重将与此库进行比对。支持单个文件或文件夹批量上传，相似度超过阈值将拒绝上传。"
@@ -1547,7 +1516,7 @@ const QuickCheck = () => {
                       title: '上传时间',
                       dataIndex: 'created_at',
                       width: 180,
-                      render: (v) => v ? new Date(v).toLocaleString() : '-',
+                      render: (v) => (v ? formatApiDateTimeChina(v) : '-'),
                     },
                     {
                       title: '操作',
@@ -1568,151 +1537,10 @@ const QuickCheck = () => {
                 />
               </Space>
             </Card>
-          </TabPane>
-          
-          <TabPane tab={<><StarOutlined /> 文档评分</>} key="score">
-            <Card title="文档评分" bordered={false}>
-              <Alert
-                message="提示"
-                description="上传Word文档，系统将使用AI进行自动评分。支持单个文件或批量文件夹上传。"
-                type="info"
-                showIcon
-                style={{ marginBottom: 16 }}
-              />
-              
-              <div style={{ marginBottom: 20 }}>
-                <Space>
-                  <Button 
-                    type={uploadMode === 'single' ? 'primary' : 'default'}
-                    onClick={() => setUploadMode('single')}
-                  >
-                    单个文件上传
-                  </Button>
-                  <Button 
-                    type={uploadMode === 'batch' ? 'primary' : 'default'}
-                    onClick={() => setUploadMode('batch')}
-                  >
-                    文件夹批量上传
-                  </Button>
-                </Space>
-              </div>
-              
-              <Upload
-                name="file"
-                accept=".doc,.docx"
-                fileList={fileList}
-                beforeUpload={(file) => {
-                  if (uploadMode === 'single') {
-                    handleScoreDocument(file)
-                    return false
-                  }
-                  return false
-                }}
-                onChange={(info) => {
-                  // 处理文件夹上传（directory模式）
-                  if (uploadMode === 'batch' && info.fileList.length > 0) {
-                    // 防止重复处理：检查是否正在处理中
-                    if (isBatchProcessing) {
-                      console.log('批量处理正在进行中，跳过此次上传')
-                      setFileList([])
-                      return
-                    }
-
-                    const files = info.fileList
-                      .map(item => item.originFileObj)
-                      .filter(Boolean)
-
-                    if (files.length > 0) {
-                      // 直接调用批量处理，清空文件列表
-                      setFileList([])
-                      handleBatchUpload(files)
-                    } else {
-                      setFileList([])
-                    }
-                  } else {
-                    setFileList([])
-                  }
-                }}
-                onDrop={(e) => {
-                  // 防止重复处理：检查是否正在处理中
-                  if (uploadMode === 'batch' && !isBatchProcessing) {
-                    const files = Array.from(e.dataTransfer.files)
-
-                    if (files.length > 0) {
-                      handleBatchUpload(files)
-                    }
-                  }
-                }}
-                directory={uploadMode === 'batch'}
-                showUploadList={false}
-                drag
-              >
-                <p className="ant-upload-drag-icon">
-                  <UploadOutlined />
-                </p>
-                <p className="ant-upload-text">
-                  {uploadMode === 'single' ? '点击或拖拽文件到此区域进行评分' : '点击或拖拽文件夹到此区域进行批量评分'}
-                </p>
-                <p className="ant-upload-hint">
-                  只支持上传.doc和.docx格式的Word文档，单个文件大小不超过 100MB
-                </p>
-              </Upload>
-              
-              {uploadingFile && (
-                <div style={{ marginTop: 20 }}>
-                  <Text>正在上传: {uploadingFile}</Text>
-                  <Progress percent={uploadProgress} status="active" />
-                </div>
-              )}
-              
-              {scoreResult && uploadMode === 'single' && (
-                <div style={{ marginTop: 20 }}>
-                  <Card
-                    title="评分结果"
-                    extra={
-                      <Space>
-                        <Button
-                          type="primary"
-                          icon={<DownloadOutlined />}
-                          onClick={handleExportScore}
-                        >
-                          导出Word文档
-                        </Button>
-                        <Button
-                          size="small"
-                          onClick={() => {
-                            // 清空前端显示结果，不影响数据库
-                            setScoreResult(null)
-                            clearSingleResult()
-                            message.success('已清空显示结果')
-                          }}
-                        >
-                          清空结果
-                        </Button>
-                      </Space>
-                    }
-                  >
-                    <Space direction="vertical" style={{ width: '100%' }}>
-                      <div>
-                        <Text strong>总得分：</Text>
-                        <Title level={2} style={{ display: 'inline', marginLeft: 8 }}>
-                          {scoreResult.score} 分
-                        </Title>
-                      </div>
-                      <Divider />
-                      <div>
-                        <Title level={4}>评分理由：</Title>
-                        <Paragraph style={{ whiteSpace: 'pre-wrap' }}>
-                          {scoreResult.detailed_reasoning}
-                        </Paragraph>
-                      </div>
-                    </Space>
-                  </Card>
-                </div>
-              )}
-            </Card>
-          </TabPane>
-        </Tabs>
+              ),
+            },
+          ]}
+        />
     </div>
   )
 }

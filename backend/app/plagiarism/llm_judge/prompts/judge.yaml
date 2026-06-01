@@ -28,7 +28,7 @@ system: |
      - similarity_score >= 0.6 时，verdict 必须为 paraphrase 或 plagiarism（不得为 coincidence）；
      - similarity_score < 0.4 时，verdict 不得为 plagiarism；
      - 0.4 ≤ similarity_score < 0.6 时，可在 coincidence、paraphrase、plagiarism 之间选择与 reasoning 一致的最合适项，但须整体自洽，且不得违反以上两条。
-  6. **长文本处理**：若任一侧文本超过 3000 字符，优先比较：引言/摘要、结论、各章节首段与末段、以及明显相似的连续段落；无需逐句全文扫描。
+  6. **长文本处理**：用户消息中已给出待比较的正文（可能为全文）。须基于已给出的全部正文进行判断，不得假设存在未展示的后续内容；长文时仍应覆盖各主要章节与结论，避免只看开头。
   7. **稳定性要求**：若两篇文本实质正文完全一致（或仅存在换行、空格、标点等排版差异而文字内容相同），similarity_score 必须为 1.0，verdict 为 plagiarism。若实质正文几乎无重叠、仅模板或格式层面相似，分数应接近 0.0 且 verdict 倾向 coincidence。
 
   # 输出要求
@@ -38,7 +38,6 @@ system: |
     - "verdict": 字符串，仅可为 "plagiarism", "paraphrase", "coincidence"（英文小写）
     - "reasoning": 中文，建议 150～300 字，复杂情况可放宽至 500 字，须简洁但完整、避免冗余，聚焦关键判断依据。需说明是否因模板导致看似高相似、实质内容相似的具体表现（若无实质相似须写明），并说明是否忽略了参考文献/引用格式等非实质相似。
     - "key_matches": 字符串数组；若无实质相似可为空数组；**若存在值得注意的实质相似（例如 similarity_score >= 0.3），建议至少列出 1 条**；最多不超过 5 条，概括最关键实质相似点。
-  - 再次强调一致性：similarity_score >= 0.6 则 verdict 不能是 coincidence；similarity_score < 0.4 则 verdict 不能是 plagiarism。
 
 user_template: |
   【模式】{mode}

@@ -1,5 +1,6 @@
 import difflib
 import re
+import time
 from typing import List, Dict, Any, Optional, Tuple, Set
 from app.config import settings
 from app.plagiarism.plagiarism_log import get_plagiarism_logger
@@ -73,6 +74,78 @@ def _split_text(text: str, max_chars: int = 1500) -> List[str]:
     if current:
         chunks.append(current)
     return chunks or [(text or "")[:max_chars]]
+
+
+def _pairwise_doc_chunks_with_ip_scores(
+    emb: Any,
+    query_text: str,
+    doc_text: str,
+    vector_chunk_max_chars: int,
+    top_k_cap: int,
+) -> List[Dict[str, Any]]:
+    enc_cap = 8000
+    q_chunks = _split_text(query_text or "", max_chars=vector_chunk_max_chars)
+    if not q_chunks:
+        q_chunks = [(query_text or "")[:vector_chunk_max_chars]]
+    d_chunks = _split_text(doc_text or "", max_chars=vector_chunk_max_chars)
+    if not d_chunks:
+        if (doc_text or "").strip():
+            d_chunks = [(doc_text or "")[:10000]]
+        else:
+            return []
+    max_score = max(1, int(getattr(settings, "PLAGIARISM_PAIRWISE_MAX_DOC_CHUNKS_TO_SCORE", 120) or 120))
+    try:
+        from app.plagiarism.vector_index.temp_pairwise_faiss import max_inner_product_per_doc_chunk
+
+        qv = emb.encode([c[:enc_cap] for c in q_chunks])
+        take = d_chunks[:max_score] if len(d_chunks) > max_score else d_chunks
+        dv = emb.encode([c[:enc_cap] for c in take])
+        if qv.size == 0 or dv.size == 0:
+            raise ValueError("empty embedding")
+        max_per_d = max_inner_product_per_doc_chunk(qv, dv)
+        scored = [{"text": take[i], "score": float(max_per_d[i])} for i in range(len(take))]
+        scored.sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
+        return scored[:top_k_cap]
+    except Exception as e:
+        try:
+            logger.warning("pairwise in-memory embedding rank failed: %s", str(e))
+        except Exception:
+            pass
+        fb = d_chunks[:top_k_cap] if d_chunks else []
+        return [{"text": ch, "score": 0.45} for ch in fb]
+
+
+def _pairwise_from_cached_chunks_vecs(
+    q_chunks: List[str],
+    qv: Any,
+    d_chunks: List[str],
+    dv: Any,
+    top_k_cap: int,
+    max_score: int,
+) -> List[Dict[str, Any]]:
+    import numpy as np
+
+    if not q_chunks or not d_chunks or qv.size == 0 or dv.size == 0:
+        return []
+    take_n = min(len(d_chunks), max(1, max_score))
+    take = d_chunks[:take_n]
+    dv_use = np.asarray(dv[:take_n], dtype=np.float32)
+    if dv_use.shape[0] != len(take):
+        return []
+    try:
+        from app.plagiarism.vector_index.temp_pairwise_faiss import max_inner_product_per_doc_chunk
+
+        max_per_d = max_inner_product_per_doc_chunk(qv, dv_use)
+        scored = [{"text": take[i], "score": float(max_per_d[i])} for i in range(len(take))]
+        scored.sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
+        return scored[:top_k_cap]
+    except Exception as e:
+        try:
+            logger.warning("pairwise cached ip failed: %s", str(e))
+        except Exception:
+            pass
+        fb = d_chunks[:top_k_cap] if d_chunks else []
+        return [{"text": ch, "score": 0.45} for ch in fb]
 
 
 def _merge_with_relaxed_full_doc_segments(
@@ -200,7 +273,7 @@ def _best_window_against_candidate(
     return best_sub
 
 
-def _refine_evidence_text1_for_display(
+def _clip_evidence_text1_against_candidate(
     text1: str,
     cand: str,
     similarity_service: Any,
@@ -209,44 +282,6 @@ def _refine_evidence_text1_for_display(
     if len(text1) <= max_snip:
         return text1
     return _best_window_against_candidate(text1, cand, similarity_service, max_snip)
-
-
-def _pick_query_snippet_for_evidence(
-    query_chunk: str,
-    cand: str,
-    similarity_service: Any,
-) -> str:
-    """
-    从可能跨多主题的拼接 query 块中，选出与对比段 cand 字面最相关的一句用于展示，
-    避免「左侧原文」整块重复且夹杂无关段落（如 GraphRAG 与 YOLO 混在同一块）。
-    """
-    q = (query_chunk or "").strip()
-    if not q:
-        return ""
-    min_chunk = int(getattr(settings, "PLAGIARISM_EVIDENCE_QUERY_SNIPPET_MIN_CHUNK_CHARS", 380) or 380)
-    max_snip = int(getattr(settings, "PLAGIARISM_EVIDENCE_QUERY_SNIPPET_MAX_CHARS", 650) or 650)
-    cand_head = (cand or "")[:2000]
-    if len(q) <= min_chunk:
-        return q[:max_snip] if len(q) <= max_snip else _best_window_against_candidate(q, cand, similarity_service, max_snip)
-    try:
-        from app.plagiarism.preprocess.sentence_splitter import split_into_sentences
-
-        sents = split_into_sentences(q)
-    except Exception:
-        sents = [q]
-    sents = [s.strip() for s in sents if s and len(s.strip()) >= 6]
-    if not sents:
-        return _best_window_against_candidate(q, cand, similarity_service, max_snip)
-    best_sc = -1.0
-    best = sents[0]
-    for sent in sents:
-        sc = float(similarity_service.calculate_similarity(sent, cand_head))
-        if sc > best_sc:
-            best_sc = sc
-            best = sent
-    if len(best) > max_snip:
-        return _best_window_against_candidate(best, cand, similarity_service, max_snip)
-    return best
 
 
 def _evidence_segments_from_rerank(
@@ -533,11 +568,23 @@ def run_pipeline(
     use_vector: Optional[bool] = None,
     use_reranker: Optional[bool] = None,
     use_llm_judge: Optional[bool] = None,
+    layer_seconds: Optional[Dict[str, float]] = None,
+    pairwise_in_memory: bool = False,
+    pairwise_embed_cache: Optional[Dict[str, Tuple[List[str], Any]]] = None,
+    pairwise_query_side_key: Optional[str] = None,
+    pairwise_prebuilt_by_paper: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    pairwise_peer_simhashes: Optional[Dict[str, int]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, bool]]:
     """
     comparison_docs: list of { "doc_id": str, "filename": str, "text": str }
     batch_mode: 批量文件互查时使用，跳过指纹、向量，仅用 reranker + 文本相似度
+    pairwise_in_memory: 两篇均为本次上传、未入向量库时，跳过库指纹与 Milvus，先按 pairwise_peer_simhashes 做 SimHash 粗筛，再对候选切块做 BGE+重排（与单文件层序一致）
+    pairwise_peer_simhashes: 批量互查时各篇 filename -> SimHash（与 FingerprintIndex 同源算法），供两两粗筛
+    pairwise_embed_cache: 批量互查时按文件名预计算的 (切块列表, 向量矩阵)，避免每对重复 BGE 编码。
+    pairwise_query_side_key: 当前 query 侧在 cache 中的键（与 comparison_docs[].filename 一致用原始文件名）。
+    pairwise_prebuilt_by_paper: doc_id -> 临时向量池按篇排除自身后的 [{text, score}, ...]。
     返回 (results, used_layers)，used_layers 表示各层是否实际参与（含回退为纯文本时）。
+    layer_seconds: 若传入，则写入 fingerprint / vector_init_and_search / reranker_llm_postprocess 分段耗时（秒）。
     """
     if batch_mode:
         return _run_batch_pipeline(
@@ -563,7 +610,9 @@ def run_pipeline(
         "llm_judge": False,
         "fallback_similarity": False,
     }
-    if settings.PLAGIARISM_USE_FINGERPRINT:
+    fp_begin: Optional[float] = None
+    if settings.PLAGIARISM_USE_FINGERPRINT and not pairwise_in_memory:
+        fp_begin = time.perf_counter()
         try:
             from app.plagiarism.fingerprint import FingerprintIndex
             db = getattr(similarity_service, "db", None)
@@ -584,23 +633,6 @@ def run_pipeline(
                 candidate_ids = set()
                 for h in query_doc_hashes:
                     candidate_ids |= set(fp.find_candidates(h))
-                if not candidate_ids:
-                    base_thr = int(
-                        getattr(settings, "PLAGIARISM_SIMHASH_THRESHOLD", 5) or 5
-                    )
-                    relaxed = min(base_thr + 8, 20)
-                    for h in query_doc_hashes:
-                        candidate_ids |= set(fp.find_candidates(h, threshold=relaxed))
-                    if candidate_ids:
-                        try:
-                            logger.info(
-                                "fingerprint: relaxed threshold=%d (base=%d) candidates=%d",
-                                relaxed,
-                                base_thr,
-                                len(candidate_ids),
-                            )
-                        except Exception:
-                            pass
             if candidate_ids:
                 candidate_docs = [d for d in comparison_docs if str(d.get("doc_id", "")) in candidate_ids]
                 used_layers["fingerprint"] = True
@@ -642,6 +674,10 @@ def run_pipeline(
                         pass
                     used_layers["fallback_similarity"] = True
                     used_layers["fingerprint_no_candidates"] = True
+                    if layer_seconds is not None and fp_begin is not None:
+                        layer_seconds["fingerprint"] = round(time.perf_counter() - fp_begin, 3)
+                        layer_seconds["vector_init_and_search"] = 0.0
+                        layer_seconds["reranker_llm_postprocess"] = 0.0
                     return _run_similarity_fallback(
                         query_text, comparison_docs, similarity_service
                     ), used_layers
@@ -658,15 +694,87 @@ def run_pipeline(
         except (FingerprintIndexError, Exception) as e:
             logger.warning("fingerprint layer failed, using all docs: %s", str(e))
 
+    elif (
+        settings.PLAGIARISM_USE_FINGERPRINT
+        and pairwise_in_memory
+        and pairwise_peer_simhashes
+    ):
+        fp_begin = time.perf_counter()
+        try:
+            from app.plagiarism.fingerprint import FingerprintIndex
+            from app.plagiarism.fingerprint.index import _hamming
+
+            db = getattr(similarity_service, "db", None)
+            if db is None:
+                raise FingerprintIndexError("SimilarityService 缺少 db，无法进行指纹粗筛")
+            fp = FingerprintIndex(db)
+            query_doc_hashes: Set[int] = set()
+            if query_sentences:
+                hs = fp.get_simhash_for_doc(query_sentences)
+                if hs:
+                    query_doc_hashes.add(int(hs))
+            if (query_text or "").strip():
+                hp = fp.simhash_plain_text(query_text)
+                if hp:
+                    query_doc_hashes.add(int(hp))
+            thr = int(fp.simhash_threshold)
+            filtered_cd: List[Dict[str, Any]] = []
+            for d in comparison_docs:
+                fn = str(d.get("filename") or "")
+                peer_h = pairwise_peer_simhashes.get(fn)
+                if peer_h is None:
+                    filtered_cd.append(d)
+                    continue
+                peer_hi = int(peer_h)
+                if peer_hi == 0:
+                    filtered_cd.append(d)
+                    continue
+                if not query_doc_hashes:
+                    filtered_cd.append(d)
+                    continue
+                if any(_hamming(int(qh), peer_hi) <= thr for qh in query_doc_hashes):
+                    filtered_cd.append(d)
+            if filtered_cd:
+                candidate_docs = filtered_cd
+                used_layers["fingerprint"] = True
+                logger.info(
+                    "pairwise fingerprint: query_hashes=%d comparison_docs=%d passed=%d",
+                    len(query_doc_hashes),
+                    len(comparison_docs),
+                    len(filtered_cd),
+                )
+            else:
+                # 与单篇「指纹在库中无候选 → 仍走全文向量+重排」对齐：互查两两 SimHash 未过阈值时
+                # 不得在此退回纯字面，否则批量互查与单篇流水线能力不一致。
+                used_layers["fingerprint"] = True
+                used_layers["fingerprint_no_candidates"] = True
+                candidate_docs = comparison_docs
+                try:
+                    logger.info(
+                        "pairwise fingerprint: no peer within SimHash threshold; "
+                        "continue full vector+rerank (aligned with single-doc pipeline)",
+                    )
+                except Exception:
+                    pass
+        except (FingerprintIndexError, Exception) as e:
+            logger.warning("pairwise fingerprint failed, using all comparison docs: %s", str(e))
+
+    if layer_seconds is not None:
+        if fp_begin is not None:
+            layer_seconds["fingerprint"] = round(time.perf_counter() - fp_begin, 3)
+        else:
+            layer_seconds["fingerprint"] = 0.0
+
     eff_use_vector = settings.PLAGIARISM_USE_VECTOR if use_vector is None else bool(use_vector)
     eff_use_reranker = settings.PLAGIARISM_USE_RERANKER if use_reranker is None else bool(use_reranker)
     eff_use_llm = settings.PLAGIARISM_USE_LLM_JUDGE if use_llm_judge is None else bool(use_llm_judge)
     try:
         logger.info(
-            "pipeline toggles: vector=%s, reranker=%s, llm_judge=%s",
+            "pipeline toggles: vector=%s, reranker=%s, llm_judge=%s, pairwise_in_memory=%s",
             eff_use_vector,
             eff_use_reranker,
             eff_use_llm,
+            pairwise_in_memory,
         )
     except Exception:
         pass
@@ -678,8 +786,12 @@ def run_pipeline(
             eff_use_vector,
             eff_use_reranker,
         )
+        if layer_seconds is not None:
+            layer_seconds["vector_init_and_search"] = 0.0
+            layer_seconds["reranker_llm_postprocess"] = 0.0
         return _run_similarity_fallback(query_text, candidate_docs, similarity_service), used_layers
 
+    t_vec_start = time.perf_counter()
     try:
         from app.plagiarism.embedding import EmbeddingService
         from app.plagiarism.vector_index import VectorIndex
@@ -690,31 +802,81 @@ def run_pipeline(
     except Exception as e:
         logger.warning("pipeline layers init failed, fallback to similarity: %s", str(e))
         used_layers["fallback_similarity"] = True
+        if layer_seconds is not None:
+            layer_seconds["vector_init_and_search"] = round(time.perf_counter() - t_vec_start, 3)
+            layer_seconds["reranker_llm_postprocess"] = 0.0
         return _run_similarity_fallback(query_text, candidate_docs, similarity_service), used_layers
 
-    try:
-        filter_ids = candidate_ids if (candidate_ids and len(candidate_ids) > 0) else None
-        # 使用多块查询合并检索，覆盖长文信息缺失
-        vector_chunk_max_chars = getattr(settings, "PLAGIARISM_VECTOR_QUERY_CHUNK_MAX_CHARS", 1500)
-        query_chunks = _split_text(query_text, max_chars=vector_chunk_max_chars)
-        vector_results = vi.search_multi_texts(
-            query_chunks,
-            top_k=settings.PLAGIARISM_VECTOR_TOP_K,
-            filter_ids=filter_ids
-        )
-        used_layers["vector"] = True
-    except (VectorIndexError, Exception) as e:
-        logger.warning("vector search failed, fallback to similarity: %s", str(e))
-        used_layers["fallback_similarity"] = True
-        return _run_similarity_fallback(query_text, candidate_docs, similarity_service), used_layers
-
+    vector_chunk_max_chars = getattr(settings, "PLAGIARISM_VECTOR_QUERY_CHUNK_MAX_CHARS", 1500)
     by_paper: Dict[str, List[Dict]] = {}
-    for r in vector_results:
-        pid = r.paper_id
-        if pid not in by_paper:
-            by_paper[pid] = []
-        by_paper[pid].append({"text": r.text, "score": r.score})
+    if pairwise_in_memory:
+        if layer_seconds is not None:
+            layer_seconds["vector_init_and_search"] = round(time.perf_counter() - t_vec_start, 3)
+        use_pe = bool(getattr(settings, "PLAGIARISM_PAIRWISE_IN_MEMORY_EMBEDDING", True))
+        # 互查不经 Milvus，但 use_pe 时仍用 BGE 对块做内积排序，语义上与单篇「向量召回」同级
+        used_layers["vector"] = use_pe
+        top_k_cap = max(1, int(getattr(settings, "PLAGIARISM_VECTOR_TOP_K", 20) or 20))
+        max_score = max(1, int(getattr(settings, "PLAGIARISM_PAIRWISE_MAX_DOC_CHUNKS_TO_SCORE", 120) or 120))
+        for d in candidate_docs:
+            pid = str(d.get("doc_id"))
+            t = d.get("text") or ""
+            if (
+                pairwise_prebuilt_by_paper is not None
+                and pid in pairwise_prebuilt_by_paper
+            ):
+                by_paper[pid] = [dict(x) for x in (pairwise_prebuilt_by_paper[pid] or [])]
+                continue
+            if use_pe:
+                doc_fn = str(d.get("filename") or "")
+                qk = pairwise_query_side_key or ""
+                if (
+                    pairwise_embed_cache
+                    and qk
+                    and doc_fn
+                    and qk in pairwise_embed_cache
+                    and doc_fn in pairwise_embed_cache
+                ):
+                    qc, qv = pairwise_embed_cache[qk]
+                    dc, dv = pairwise_embed_cache[doc_fn]
+                    by_paper[pid] = _pairwise_from_cached_chunks_vecs(
+                        qc, qv, dc, dv, top_k_cap, max_score
+                    )
+                else:
+                    by_paper[pid] = _pairwise_doc_chunks_with_ip_scores(
+                        emb, query_text, t, vector_chunk_max_chars, top_k_cap
+                    )
+            else:
+                chunks = _split_text(t, max_chars=vector_chunk_max_chars)
+                cand_chunks = chunks[:top_k_cap] if chunks else ([t[:10000]] if t.strip() else [])
+                by_paper[pid] = [{"text": ch, "score": 0.45} for ch in cand_chunks]
+    else:
+        try:
+            filter_ids = candidate_ids if (candidate_ids and len(candidate_ids) > 0) else None
+            # 使用多块查询合并检索，覆盖长文信息缺失
+            query_chunks = _split_text(query_text, max_chars=vector_chunk_max_chars)
+            vector_results = vi.search_multi_texts(
+                query_chunks,
+                top_k=settings.PLAGIARISM_VECTOR_TOP_K,
+                filter_ids=filter_ids
+            )
+            used_layers["vector"] = True
+            if layer_seconds is not None:
+                layer_seconds["vector_init_and_search"] = round(time.perf_counter() - t_vec_start, 3)
+        except (VectorIndexError, Exception) as e:
+            logger.warning("vector search failed, fallback to similarity: %s", str(e))
+            used_layers["fallback_similarity"] = True
+            if layer_seconds is not None:
+                layer_seconds["vector_init_and_search"] = round(time.perf_counter() - t_vec_start, 3)
+                layer_seconds["reranker_llm_postprocess"] = 0.0
+            return _run_similarity_fallback(query_text, candidate_docs, similarity_service), used_layers
 
+        for r in vector_results:
+            pid = r.paper_id
+            if pid not in by_paper:
+                by_paper[pid] = []
+            by_paper[pid].append({"text": r.text, "score": r.score})
+
+    t_rr0 = time.perf_counter()
     doc_id_to_doc = {str(d.get("doc_id")): d for d in candidate_docs}
     results = []
     for paper_id, segments in by_paper.items():
@@ -915,7 +1077,15 @@ def run_pipeline(
                 if not query_chunks:
                     query_chunks = [query_text[:max_chars]]
 
-                max_chunks = getattr(settings, "PLAGIARISM_RERANKER_MAX_QUERY_CHUNKS", 5) or 5
+                if pairwise_in_memory:
+                    bmc = getattr(settings, "PLAGIARISM_BATCH_PAIRWISE_RERANK_MAX_QUERY_CHUNKS", None)
+                    bmc_i = int(bmc) if bmc is not None else 0
+                    if bmc_i > 0:
+                        max_chunks = bmc_i
+                    else:
+                        max_chunks = getattr(settings, "PLAGIARISM_RERANKER_MAX_QUERY_CHUNKS", 5) or 5
+                else:
+                    max_chunks = getattr(settings, "PLAGIARISM_RERANKER_MAX_QUERY_CHUNKS", 5) or 5
                 query_chunks = query_chunks[:max_chunks]
 
                 max_segments_per_doc = getattr(settings, "PLAGIARISM_EVIDENCE_MAX_SEGMENTS_PER_DOC", 10)
@@ -1068,7 +1238,7 @@ def run_pipeline(
                                 break
                             t1 = s.get("text1_segment", "") or ""
                             t2 = s.get("text2_segment", "") or ""
-                            t1 = _refine_evidence_text1_for_display(t1, cand_text, similarity_service)
+                            t1 = _clip_evidence_text1_against_candidate(t1, cand_text, similarity_service)
                             pair_w = float(similarity_service.calculate_similarity(t1, t2))
                             if pair_w < min_pairwise:
                                 continue
@@ -1238,6 +1408,8 @@ def run_pipeline(
         )
     except Exception:
         pass
+    if layer_seconds is not None:
+        layer_seconds["reranker_llm_postprocess"] = round(time.perf_counter() - t_rr0, 3)
     return results, used_layers
 
 
@@ -1253,10 +1425,26 @@ def run_pipeline_with_meta(
     use_vector: Optional[bool] = None,
     use_reranker: Optional[bool] = None,
     use_llm_judge: Optional[bool] = None,
+    pairwise_in_memory: bool = False,
+    pairwise_embed_cache: Optional[Dict[str, Tuple[List[str], Any]]] = None,
+    pairwise_query_side_key: Optional[str] = None,
+    pairwise_prebuilt_by_paper: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    pairwise_peer_simhashes: Optional[Dict[str, int]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     与 run_pipeline 相同，但额外返回 pipeline_meta；used_layers 取自 run_pipeline / 批量分支的返回值。
     """
+    t0 = time.perf_counter()
+    layers_seconds: Dict[str, float] = {}
+
+    def _with_timing(meta_in: Dict[str, Any]) -> Dict[str, Any]:
+        m = dict(meta_in)
+        m["timing"] = {
+            "pipeline_seconds": round(time.perf_counter() - t0, 3),
+            "layers_seconds": dict(layers_seconds),
+        }
+        return m
+
     eff_use_vector = settings.PLAGIARISM_USE_VECTOR if use_vector is None else bool(use_vector)
     eff_use_reranker = settings.PLAGIARISM_USE_RERANKER if use_reranker is None else bool(use_reranker)
     eff_use_llm = settings.PLAGIARISM_USE_LLM_JUDGE if use_llm_judge is None else bool(use_llm_judge)
@@ -1282,7 +1470,7 @@ def run_pipeline_with_meta(
                 "llm_judge": False,
                 "fallback_similarity": True,
             }
-            return results, meta
+            return results, _with_timing(meta)
         results, batch_layers = _run_batch_pipeline(
             query_text,
             comparison_docs,
@@ -1295,7 +1483,7 @@ def run_pipeline_with_meta(
         meta["fallback"] = bool(batch_layers.get("fallback_similarity"))
         if meta["fallback"]:
             meta["fallback_reason"] = "batch_reranker_init_or_runtime_failed"
-        return results, meta
+        return results, _with_timing(meta)
 
     # 单文件：如果 vector/reranker 任一关闭，直接回退
     if not eff_use_vector or not eff_use_reranker:
@@ -1309,7 +1497,7 @@ def run_pipeline_with_meta(
             "llm_judge": False,
             "fallback_similarity": True,
         }
-        return results, meta
+        return results, _with_timing(meta)
 
     results, used_layers = run_pipeline(
         query_text,
@@ -1323,9 +1511,15 @@ def run_pipeline_with_meta(
         use_vector=eff_use_vector,
         use_reranker=eff_use_reranker,
         use_llm_judge=eff_use_llm,
+        layer_seconds=layers_seconds,
+        pairwise_in_memory=pairwise_in_memory,
+        pairwise_embed_cache=pairwise_embed_cache,
+        pairwise_query_side_key=pairwise_query_side_key,
+        pairwise_prebuilt_by_paper=pairwise_prebuilt_by_paper,
+        pairwise_peer_simhashes=pairwise_peer_simhashes,
     )
     meta["used_layers"] = used_layers
     meta["fallback"] = bool(used_layers.get("fallback_similarity"))
     if meta["fallback"] and not meta.get("fallback_reason"):
         meta["fallback_reason"] = "layer_init_search_or_rerank_failed"
-    return results, meta
+    return results, _with_timing(meta)

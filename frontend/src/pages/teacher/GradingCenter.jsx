@@ -1,9 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react'
-import { Table, Button, Space, Tag, message, Select, Empty, Upload, Modal, Form, Progress, Card, Alert, Popconfirm, Checkbox } from 'antd'
+import { Table, Button, Space, Tag, message, Select, Empty, Upload, Modal, Form, Progress, Card, Alert, Popconfirm } from 'antd'
 import { UploadOutlined, DeleteOutlined, ThunderboltOutlined } from '@ant-design/icons'
 import { useNavigate } from 'react-router-dom'
 import api, { getErrorMessage } from '../../services/api'
 import dayjs from 'dayjs'
+import { formatApiDateTimeChina } from '../../utils/formatApiDateTime'
 
 const GradingCenter = () => {
   const [loading, setLoading] = useState(true)
@@ -13,7 +14,6 @@ const GradingCenter = () => {
   const [batchUploading, setBatchUploading] = useState(false)
   const [batchProgress, setBatchProgress] = useState({ total: 0, completed: 0, current: '' })
   const [batchResults, setBatchResults] = useState([])
-  const [autoGrade, setAutoGrade] = useState(false) // 是否立即批改
   const [gradingProgress, setGradingProgress] = useState({ total: 0, completed: 0, failed: 0, current: '', taskId: null, isGrading: false }) // 批改进度
   const [selectedRowKeys, setSelectedRowKeys] = useState([])
   const [batchGrading, setBatchGrading] = useState(false)
@@ -96,8 +96,7 @@ const GradingCenter = () => {
         setTaskCompletedShown(false)
       }
     } catch (error) {
-      console.warn('检查当前批改任务失败:', error)
-      // 不影响其他功能
+      message.warning('检查当前批改状态失败：' + getErrorMessage(error, '请稍后刷新页面'))
     }
   }
 
@@ -187,51 +186,29 @@ const GradingCenter = () => {
       setLoading(true)
       const results = []
 
-      console.log('开始加载批改结果...')
+      if (import.meta.env.DEV) {
+        console.log('开始加载批改结果...')
+      }
       const startTime = Date.now()
 
       // 获取教师文档和批量批改结果
       const gradingResultsResponse = await api.get('/grading/all-grading-results', {
-        timeout: 60000 // 60秒超时
+        timeout: 120000,
       })
-      console.log(`获取批改结果耗时: ${Date.now() - startTime}ms`)
+      if (import.meta.env.DEV) {
+        console.log(`获取批改结果耗时: ${Date.now() - startTime}ms`)
+      }
       const gradingResults = Array.isArray(gradingResultsResponse.data) ? gradingResultsResponse.data : []
       results.push(...gradingResults)
 
-      // 获取待批改的提交
-      try {
-        const todoResponse = await api.get('/grading/todo')
-        const todoItems = Array.isArray(todoResponse.data) ? todoResponse.data : []
-
-        // 转换为与grading results相同的格式
-        const formattedTodoItems = todoItems.map(item => ({
-          id: item.id,
-          type: 'submission',
-          filename: `${item.student_name || '学生'} - ${item.assignment_title || '作业'}`,
-          student_name: item.student_name || '-',
-          student_id: item.student_number || '-',
-          course_name: item.class_name || '-',
-          total_score: item.has_grading ? (item.grading_result?.total_score || 0) : 0,
-          created_at: item.submitted_at,
-          document_id: null,
-          batch_result_id: null,
-          submission_id: item.id, // 添加submission_id用于导航
-          is_graded: item.has_grading
-        }))
-
-        results.push(...formattedTodoItems)
-      } catch (error) {
-        console.warn('Failed to load todo items:', error)
-        // 不影响其他数据的加载
+      if (import.meta.env.DEV) {
+        console.log('加载的批改结果:', results)
+        console.log('文档类型统计:', {
+          teacher_document: results.filter(r => r.type === 'teacher_document').length,
+          batch_result: results.filter(r => r.type === 'batch_result').length,
+          total: results.length
+        })
       }
-
-      console.log('加载的批改结果:', results)
-      console.log('文档类型统计:', {
-        teacher_document: results.filter(r => r.type === 'teacher_document').length,
-        batch_result: results.filter(r => r.type === 'batch_result').length,
-        submission: results.filter(r => r.type === 'submission').length,
-        total: results.length
-      })
       setBatchResults(results)
       currentBatchResultIdsRef.current = new Set(
         results.filter(r => r.batch_result_id).map(r => r.batch_result_id)
@@ -241,12 +218,7 @@ const GradingCenter = () => {
 
     } catch (error) {
       console.error('Failed to load grading results:', error)
-      console.error('Error details:', {
-        message: error.message,
-        code: error.code,
-        status: error.response?.status,
-        url: error.config?.url
-      })
+      message.error('加载批改列表失败：' + getErrorMessage(error))
       setBatchResults([])
     } finally {
       setLoading(false)
@@ -262,9 +234,6 @@ const GradingCenter = () => {
       } else if (record.type === 'batch_result' && record.batch_result_id) {
         await api.delete(`/grading/batch-results/${record.batch_result_id}`)
         message.success('批量批改结果已删除')
-      } else if (record.type === 'submission') {
-        message.warning('提交记录不支持删除操作')
-        return
       } else {
         message.warning('该类型的文档暂不支持删除')
         return
@@ -285,11 +254,11 @@ const GradingCenter = () => {
       return
     }
 
-    // 去重：根据文件名去重
+    // 去重：文件夹上传时用 webkitRelativePath 区分不同子目录下的同名文件
     const uniqueFiles = []
     const fileMap = new Map()
     files.forEach(file => {
-      const key = file.name
+      const key = file.webkitRelativePath || file.name
       if (!fileMap.has(key)) {
         fileMap.set(key, file)
         uniqueFiles.push(file)
@@ -308,16 +277,16 @@ const GradingCenter = () => {
 
     processingRef.current = true
     setBatchUploading(true)
-    setBatchProgress({ total: wordFiles.length, completed: 0, current: autoGrade ? '准备上传并批改...' : '准备上传...' })
+    setBatchProgress({ total: wordFiles.length, completed: 0, current: '准备上传并批改...' })
 
     try {
       const formData = new FormData()
       wordFiles.forEach(file => {
         formData.append('files', file)
       })
-      formData.append('auto_grade', autoGrade)
+      formData.append('auto_grade', true)
 
-      setBatchProgress({ total: wordFiles.length, completed: 0, current: autoGrade ? '正在上传并批改文件...' : '正在上传文件...' })
+      setBatchProgress({ total: wordFiles.length, completed: 0, current: '正在上传并批改文件...' })
       
       const response = await api.post('/submissions/batch-upload', formData, {
         headers: { 'Content-Type': 'multipart/form-data' },
@@ -325,7 +294,7 @@ const GradingCenter = () => {
         onUploadProgress: (progressEvent) => {
           if (progressEvent.total) {
             const percent = Math.round((progressEvent.loaded * 100) / progressEvent.total)
-            setBatchProgress(prev => ({ ...prev, current: autoGrade ? `上传中 ${percent}%` : `上传中 ${percent}%` }))
+            setBatchProgress(prev => ({ ...prev, current: `上传中 ${percent}%` }))
           }
         }
       })
@@ -342,8 +311,8 @@ const GradingCenter = () => {
         message.warning(`${response.data.error_count} 个文件上传失败`)
       }
 
-      // 如果设置了自动批改且有批改任务ID，开始监控批改进度
-      if (autoGrade && response.data?.batch_task_id) {
+      // 若有批改任务 ID，开始监控批改进度
+      if (response.data?.batch_task_id) {
         completedMessageShownForTaskRef.current = null
         setTaskCompletedShown(false)
 
@@ -365,14 +334,14 @@ const GradingCenter = () => {
         gradingIntervalRef.current = setInterval(() => {
           pollGradingProgress(response.data.batch_task_id)
         }, 8000)
-      } else if (autoGrade) {
+      } else {
         message.info('文件已上传，可以使用"批量批改"功能进行批改', 5)
       }
 
       // 显示批改结果并保存ID
       if (response.data?.results && response.data.results.length > 0) {
         const successResults = response.data.results.filter(r => r.success && r.batch_result_id)
-        if (successResults.length > 0 && autoGrade) {
+        if (successResults.length > 0) {
           // 批改在后台进行，这里不立即显示结果
           message.info(`上传完成，已开始自动批改 ${successResults.length} 个文件，请等待批改完成`, 3)
 
@@ -439,7 +408,7 @@ const GradingCenter = () => {
         }
         gradingIntervalRef.current = setInterval(() => {
           pollGradingProgress(response.data.task_id)
-        }, 8000) // 每5秒查询一次进度
+        }, 8000) // 每 8 秒查询一次进度
       } else {
         // 如果没有任务ID，延迟刷新
         setTimeout(() => {
@@ -611,7 +580,7 @@ const GradingCenter = () => {
             title: '批改时间',
             dataIndex: 'created_at',
             key: 'created_at',
-            render: (text) => text ? dayjs(text).format('YYYY-MM-DD HH:mm') : '-',
+            render: (text) => formatApiDateTimeChina(text),
           },
                   {
                     title: '操作',
@@ -636,8 +605,6 @@ const GradingCenter = () => {
                                 navigate(`/teacher/grading/document/${record.document_id}`)
                               } else if (record.type === 'batch_result' && record.batch_result_id) {
                                 navigate(`/teacher/grading/batch/${record.batch_result_id}`)
-                              } else if (record.type === 'submission' && record.submission_id) {
-                                navigate(`/teacher/grading/${record.submission_id}`)
                               } else {
                                 message.warning('无法确定文档类型')
                               }
@@ -703,21 +670,10 @@ const GradingCenter = () => {
         width={600}
       >
         <Form form={form} layout="vertical">
-          <Form.Item label="上传选项">
-            <Checkbox
-              checked={autoGrade}
-              onChange={(e) => setAutoGrade(e.target.checked)}
-              disabled={batchUploading}
-            >
-              上传后立即批改
-            </Checkbox>
-          </Form.Item>
           <Form.Item label="上传文件">
             <Alert
               message="提示"
-              description={autoGrade
-                ? "上传文件后会自动进行批改。支持单个文件或文件夹批量上传。"
-                : "上传文件后仅保存文件，不会自动批改。可以使用批量批改功能进行批改。支持单个文件或文件夹批量上传。"}
+              description="上传文件后会自动进行批改。支持单个文件或文件夹批量上传。"
               type="info"
               showIcon
               style={{ marginBottom: 12 }}

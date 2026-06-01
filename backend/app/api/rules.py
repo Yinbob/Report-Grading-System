@@ -5,7 +5,7 @@ import json
 import re
 from json import JSONDecoder
 from pathlib import Path
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -15,8 +15,11 @@ from app.models.llm_config import UserLLMConfig
 from app.schemas.grading import GradingRuleCreate, GradingRuleResponse, GradingRuleUpdate
 from app.config import settings
 from app.utils.api_key_crypto import decrypt_api_key
+from app.utils.llm_config_owner import llm_config_owner_user_id
 from app.utils.logger import get_logger
+from app.utils.grading_merge import clamp_ai_deduction
 from app.core.prompt_config.loader import get_yaml_str
+from app.core.llm_integration.client import LLMClient
 
 router = APIRouter(prefix="/api/grading-rules", tags=["grading-rules"])
 logger = get_logger("rules")
@@ -37,24 +40,127 @@ def _strip_markdown_json_fence(text: str) -> str:
     return t
 
 
-def _parse_rules_extraction_json(response_text: str) -> Dict[str, Any]:
-    """从 LLM 返回文本解析 {\"rules\": [...]}；支持 ```json 围栏与嵌套大括号。"""
-    text = _strip_markdown_json_fence(response_text)
+def _collect_json_dicts_from_text(text: str) -> List[Dict[str, Any]]:
     decoder = JSONDecoder()
+    out: List[Dict[str, Any]] = []
     for i, ch in enumerate(text):
         if ch != "{":
             continue
         try:
             obj, _ = decoder.raw_decode(text, i)
-            if isinstance(obj, dict) and "rules" in obj:
-                return obj
+            if isinstance(obj, dict):
+                out.append(obj)
         except json.JSONDecodeError:
             continue
+    return out
+
+
+def _parse_rules_extraction_json(response_text: str) -> Dict[str, Any]:
+    """从 LLM 返回文本解析 {\"rules\": [...]}；支持 ```json 围栏与嵌套大括号。"""
+    text = _strip_markdown_json_fence(response_text)
+    for obj in _collect_json_dicts_from_text(text):
+        if "rules" in obj:
+            return obj
     json_start = text.find("{")
     json_end = text.rfind("}") + 1
     if json_start >= 0 and json_end > json_start:
         return json.loads(text[json_start:json_end])
     raise ValueError("未找到JSON格式的响应")
+
+
+def _parse_grading_test_json(response_text: str) -> Dict[str, Any]:
+    """解析规则测试 LLM 返回的单个 JSON 对象；优先含 score_deduction 的对象。"""
+    text = _strip_markdown_json_fence(response_text)
+    dicts = _collect_json_dicts_from_text(text)
+    for obj in dicts:
+        if "score_deduction" in obj:
+            return obj
+    if dicts:
+        return dicts[0]
+    json_start = text.find("{")
+    json_end = text.rfind("}") + 1
+    if json_start >= 0 and json_end > json_start:
+        return json.loads(text[json_start:json_end])
+    raise ValueError("未找到JSON格式的响应")
+
+
+def _is_valid_rule_extract_api_key(key: Optional[str]) -> bool:
+    if not key or not isinstance(key, str):
+        return False
+    return not (
+        key.strip() == ""
+        or key == "sk-your-api-key-here"
+        or key == "sk-rule-extract-key-here"
+        or key.startswith("sk-placeholder")
+        or len(key.strip()) < 10
+    )
+
+
+def _llm_client_for_rule_extract(db: Session) -> LLMClient:
+    uid = llm_config_owner_user_id(db)
+    llm_config = (
+        db.query(UserLLMConfig)
+        .filter(UserLLMConfig.user_id == uid, UserLLMConfig.is_active == True)
+        .first()
+    )
+    if llm_config:
+        api_key = decrypt_api_key(llm_config.api_key, settings.SECRET_KEY) or llm_config.api_key
+        return LLMClient(
+            api_key=api_key,
+            api_base=llm_config.api_base,
+            model=llm_config.model,
+            timeout=llm_config.timeout,
+            max_retries=llm_config.max_retries,
+            request_interval_seconds=getattr(llm_config, "request_interval_seconds", None),
+        )
+    if settings.LLM_RULE_EXTRACT_API_KEY and _is_valid_rule_extract_api_key(
+        settings.LLM_RULE_EXTRACT_API_KEY
+    ):
+        api_key = settings.LLM_RULE_EXTRACT_API_KEY
+        api_base = settings.LLM_RULE_EXTRACT_API_BASE or settings.LLM_API_BASE
+        model = settings.LLM_RULE_EXTRACT_MODEL or settings.LLM_MODEL
+        timeout = settings.LLM_RULE_EXTRACT_TIMEOUT or settings.LLM_TIMEOUT
+        max_retries = settings.LLM_RULE_EXTRACT_MAX_RETRIES or settings.LLM_MAX_RETRIES
+    else:
+        api_key = settings.LLM_API_KEY
+        api_base = settings.LLM_API_BASE
+        model = settings.LLM_MODEL
+        timeout = settings.LLM_TIMEOUT
+        max_retries = settings.LLM_MAX_RETRIES
+    timeout = max(int(timeout or 0), 300)
+    return LLMClient(
+        api_key=api_key,
+        api_base=api_base,
+        model=model,
+        timeout=timeout,
+        max_retries=max_retries,
+    )
+
+
+def _llm_client_for_rule_test(db: Session) -> LLMClient:
+    uid = llm_config_owner_user_id(db)
+    llm_config = (
+        db.query(UserLLMConfig)
+        .filter(UserLLMConfig.user_id == uid, UserLLMConfig.is_active == True)
+        .first()
+    )
+    if llm_config:
+        api_key = decrypt_api_key(llm_config.api_key, settings.SECRET_KEY) or llm_config.api_key
+        return LLMClient(
+            api_key=api_key,
+            api_base=llm_config.api_base,
+            model=llm_config.model,
+            timeout=llm_config.timeout,
+            max_retries=llm_config.max_retries,
+            request_interval_seconds=getattr(llm_config, "request_interval_seconds", None),
+        )
+    return LLMClient(
+        api_key=settings.LLM_API_KEY,
+        api_base=settings.LLM_API_BASE,
+        model=settings.LLM_MODEL,
+        timeout=settings.LLM_TIMEOUT,
+        max_retries=settings.LLM_MAX_RETRIES,
+    )
 
 
 @router.get("", response_model=List[GradingRuleResponse])
@@ -88,6 +194,40 @@ async def create_rule(
     db.commit()
     db.refresh(new_rule)
     return new_rule
+
+
+class PriorityUpdate(BaseModel):
+    """优先级更新项"""
+    id: int
+    priority: int
+
+
+@router.put("/batch-update-priority")
+async def batch_update_priority(
+    updates: List[PriorityUpdate],
+    db: Session = Depends(get_db)
+):
+    """批量更新规则优先级"""
+    try:
+        if not updates:
+            return {"message": "优先级更新成功", "updated_count": 0}
+        id_to_priority = {u.id: u.priority for u in updates}
+        ids = list(id_to_priority.keys())
+        rules = db.query(GradingRule).filter(GradingRule.id.in_(ids)).all()
+        updated_count = 0
+        for rule in rules:
+            if rule.id in id_to_priority:
+                rule.priority = id_to_priority[rule.id]
+                updated_count += 1
+        db.commit()
+        return {"message": "优先级更新成功", "updated_count": updated_count}
+    except Exception as e:
+        db.rollback()
+        logger.error(f"批量更新优先级失败: {str(e)}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"批量更新优先级失败: {str(e)}"
+        )
 
 
 @router.get("/{rule_id}", response_model=GradingRuleResponse)
@@ -168,35 +308,6 @@ async def activate_rule(
     return rule
 
 
-class PriorityUpdate(BaseModel):
-    """优先级更新项"""
-    id: int
-    priority: int
-
-
-@router.put("/batch-update-priority")
-async def batch_update_priority(
-    updates: List[PriorityUpdate],
-    db: Session = Depends(get_db)
-):
-    """批量更新规则优先级"""
-    try:
-        for update in updates:
-            rule = db.query(GradingRule).filter(GradingRule.id == update.id).first()
-            if rule:
-                rule.priority = update.priority
-        
-        db.commit()
-        return {"message": "优先级更新成功", "updated_count": len(updates)}
-    except Exception as e:
-        db.rollback()
-        logger.error(f"批量更新优先级失败: {str(e)}", exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"批量更新优先级失败: {str(e)}"
-        )
-
-
 @router.post("/extract-from-file")
 async def extract_rules_from_file(
     file: UploadFile = File(...),
@@ -207,8 +318,7 @@ async def extract_rules_from_file(
     from pathlib import Path
     import tempfile
     import os
-    from app.core.file_processor.processor import FileProcessor
-    from app.core.llm_integration.client import LLMClient
+    from docx import Document
     
     # 验证文件格式（支持.docx, .txt, .pdf等）
     allowed_extensions = ['.docx', '.txt', '.md', '.pdf']
@@ -251,15 +361,13 @@ async def extract_rules_from_file(
         else:
             # DOCX等需要库处理的文件，使用临时文件
             temp_dir = Path(tempfile.gettempdir())
-            safe_filename = f"rule_extract_{1}_{uuid.uuid4().hex}{file_ext}"
+            safe_filename = f"rule_extract_{uuid.uuid4().hex}{file_ext}"
             temp_file = temp_dir / safe_filename
             
             # 保存临时文件
             with open(temp_file, "wb") as f:
                 f.write(content)
         
-        # 提取文件内容
-        file_processor = FileProcessor()
         if file_ext == '.docx':
             try:
                 if temp_file is None:
@@ -267,8 +375,25 @@ async def extract_rules_from_file(
                         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                         detail="临时文件处理错误"
                     )
-                # 使用统一接口提取文本
-                file_text = file_processor.extract_text_from_document(str(temp_file), start_from_page=1)
+                # 规则提取链路：不做正文裁切/模板裁切，直接读取全文（段落 + 表格）
+                doc = Document(str(temp_file))
+                parts = []
+                for p in doc.paragraphs:
+                    t = (p.text or "").strip()
+                    if t:
+                        parts.append(t)
+                for table in doc.tables:
+                    for row in table.rows:
+                        cells = []
+                        for cell in row.cells:
+                            ct = (cell.text or "").strip()
+                            if ct:
+                                cells.append(ct)
+                        if cells:
+                            parts.append("\t".join(cells))
+                file_text = "\n".join(parts).strip()
+                if not file_text:
+                    raise ValueError("解析后文档内容为空")
             except Exception as e:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -304,80 +429,10 @@ async def extract_rules_from_file(
                 detail="PDF文件暂不支持，请使用.docx或.txt格式"
             )
         
-        # 初始化LLM客户端
-        llm_config = db.query(UserLLMConfig).filter(
-            UserLLMConfig.user_id == 1,
-            UserLLMConfig.is_active == True
-        ).first()
-        
-        if llm_config:
-            api_key = decrypt_api_key(llm_config.api_key, settings.SECRET_KEY) or llm_config.api_key
-            llm_client = LLMClient(
-                api_key=api_key,
-                api_base=llm_config.api_base,
-                model=llm_config.model,
-                timeout=llm_config.timeout,
-                max_retries=llm_config.max_retries,
-                request_interval_seconds=getattr(llm_config, "request_interval_seconds", None)
-            )
-        else:
-            # 使用规则提取专用配置，如果未配置或无效则使用默认配置
+        llm_client = _llm_client_for_rule_extract(db)
 
-            def is_valid_api_key(key):
-                """检查API Key是否有效（不是占位符）"""
-                if not key or not isinstance(key, str):
-                    return False
-                return not (
-                    key.strip() == "" or
-                    key == "sk-your-api-key-here" or
-                    key == "sk-rule-extract-key-here" or  # 规则提取专用占位符
-                    key.startswith("sk-placeholder") or
-                    len(key.strip()) < 10
-                )
-
-            # 优先使用专用配置（如果有效）
-            if settings.LLM_RULE_EXTRACT_API_KEY and is_valid_api_key(settings.LLM_RULE_EXTRACT_API_KEY):
-                api_key = settings.LLM_RULE_EXTRACT_API_KEY
-                api_base = settings.LLM_RULE_EXTRACT_API_BASE or settings.LLM_API_BASE
-                model = settings.LLM_RULE_EXTRACT_MODEL or settings.LLM_MODEL
-                timeout = settings.LLM_RULE_EXTRACT_TIMEOUT or settings.LLM_TIMEOUT
-                max_retries = settings.LLM_RULE_EXTRACT_MAX_RETRIES or settings.LLM_MAX_RETRIES
-            else:
-                # 使用默认配置
-                api_key = settings.LLM_API_KEY
-                api_base = settings.LLM_API_BASE
-                model = settings.LLM_MODEL
-                timeout = settings.LLM_TIMEOUT
-                max_retries = settings.LLM_MAX_RETRIES
-
-            # 规则提取通常更慢，避免过短超时导致前端长时间等待后失败
-            timeout = max(int(timeout or 0), 300)
-
-            llm_client = LLMClient(
-                api_key=api_key,
-                api_base=api_base,
-                model=model,
-                timeout=timeout,
-                max_retries=max_retries
-            )
-        
-        # 构建提示词，让LLM提取评分规则
-        # 智能截取策略：优先保留开头和关键部分，避免简单截断
-        MAX_CONTENT_LENGTH = 20000  # 增加到20000字符，适应更多内容
-        if len(file_text) > MAX_CONTENT_LENGTH:
-            # 智能截取：保留开头（通常包含重要信息）和结尾（可能包含总结）
-            # 开头保留60%，结尾保留40%
-            start_length = int(MAX_CONTENT_LENGTH * 0.6)
-            end_length = int(MAX_CONTENT_LENGTH * 0.4)
-            
-            file_content_preview = (
-                file_text[:start_length] + 
-                "\n\n[文档中间部分已省略...]\n\n" + 
-                file_text[-end_length:]
-            )
-            file_content_preview += f"\n\n[注意：文档总长度{len(file_text)}字符，已智能截取关键部分]"
-        else:
-            file_content_preview = file_text
+        # 构建提示词，让 LLM 提取评分规则：不做截断/预处理，直接传全文
+        file_content_preview = file_text
         
         extraction_tpl = get_yaml_str(_RULES_PROMPTS, "extraction_user")
         extraction_prompt = extraction_tpl.replace(
@@ -429,10 +484,18 @@ async def extract_rules_from_file(
         # 格式化规则数据
         formatted_rules = []
         for rule in rules:
+            raw_max_score = rule.get("max_score", 10.0)
+            if raw_max_score is None:
+                # 兼容：LLM 可能因“从严/歧义”输出 null；DB 列 max_score 不允许为空，这里兜底为 10.0
+                raw_max_score = 10.0
+            try:
+                max_score = float(raw_max_score)
+            except (TypeError, ValueError):
+                max_score = 10.0
             formatted_rules.append({
                 "name": rule.get('name', '未命名规则'),
                 "section_type": rule.get('section_type', ''),
-                "max_score": float(rule.get('max_score', 10.0)),
+                "max_score": max_score,
                 "weight": 1.0,
                 "description": rule.get('description', ''),
                 "prompt_template": rule.get('prompt_template', ''),
@@ -495,9 +558,7 @@ async def test_rule(
     """Test a grading rule with a test document"""
     import tempfile
     import os
-    import json
-    from app.core.llm_integration.client import LLMClient
-    
+
     logger.info(f"开始测试规则 - ID: {rule_id}, 文件名: {file.filename}")
     
     rule = db.query(GradingRule).filter(GradingRule.id == rule_id).first()
@@ -567,32 +628,8 @@ async def test_rule(
         
         logger.debug(f"提取到章节内容，长度: {len(section_content)} 字符")
         
-        # 初始化LLM客户端
-        llm_config = db.query(UserLLMConfig).filter(
-            UserLLMConfig.user_id == 1,
-            UserLLMConfig.is_active == True
-        ).first()
-        
-        if llm_config:
-            api_key = decrypt_api_key(llm_config.api_key, settings.SECRET_KEY) or llm_config.api_key
-            llm_client = LLMClient(
-                api_key=api_key,
-                api_base=llm_config.api_base,
-                model=llm_config.model,
-                timeout=llm_config.timeout,
-                max_retries=llm_config.max_retries,
-                request_interval_seconds=getattr(llm_config, "request_interval_seconds", None)
-            )
-        else:
-            # 使用默认配置（规则测试使用默认配置，因为需要与批改功能一致）
-            llm_client = LLMClient(
-                api_key=settings.LLM_API_KEY,
-                api_base=settings.LLM_API_BASE,
-                model=settings.LLM_MODEL,
-                timeout=settings.LLM_TIMEOUT,
-                max_retries=settings.LLM_MAX_RETRIES
-            )
-        
+        llm_client = _llm_client_for_rule_test(db)
+
         # 构建提示词
         if not rule.prompt_template:
             return {
@@ -633,24 +670,17 @@ async def test_rule(
         # 记录LLM的响应（用于调试）
         logger.debug(f"LLM原始响应，长度: {len(result)} 字符")
         
-        # 解析结果（直接解析JSON）
         parsed_result = None
-        
         try:
-            json_start = result.find('{')
-            json_end = result.rfind('}') + 1
-            if json_start >= 0 and json_end > json_start:
-                json_str = result[json_start:json_end]
-                parsed_result = json.loads(json_str)
-        except json.JSONDecodeError as e:
+            parsed_result = _parse_grading_test_json(result)
+        except (json.JSONDecodeError, ValueError) as e:
             logger.warning(f"JSON解析失败: {str(e)}")
             parsed_result = {
                 "raw_response": result,
                 "score_deduction": 0,
                 "reason": "无法解析LLM返回的JSON格式",
                 "suggestion": "请检查LLM返回格式",
-                "confidence": 0.0,
-                "examples": []
+                "examples": [],
             }
         
         # 记录解析后的结果（用于调试）
@@ -658,12 +688,13 @@ async def test_rule(
         
         # 计算得分
         max_score = float(rule.max_score) if rule.max_score is not None else 10.0
-        score_deduction = parsed_result.get('score_deduction', 0) if parsed_result else 0
+        raw_deduction = float(parsed_result.get('score_deduction', 0) or 0) if parsed_result else 0
+        score_deduction = clamp_ai_deduction(raw_deduction, max_score)
         calculated_score = max(0, max_score - score_deduction)
         
         logger.info(
             f"规则测试完成 - ID: {rule_id}, 满分: {max_score}, 扣分: {score_deduction}, "
-            f"最终得分: {calculated_score}, 置信度: {parsed_result.get('confidence', 0.0) if parsed_result else 0.0}"
+            f"最终得分: {calculated_score}"
         )
         
         # 构建测试结果数据
@@ -679,9 +710,8 @@ async def test_rule(
                 "llm_response": parsed_result or {},  # LLM解析后的响应
                 "llm_raw_response": result,  # LLM原始响应
                 "max_score": max_score,
-                "score_deduction": parsed_result.get('score_deduction', 0) if parsed_result else 0,
+                "score_deduction": score_deduction,
                 "calculated_score": calculated_score,
-                "confidence": parsed_result.get('confidence', 0.0) if parsed_result else 0.0,
                 "reason": parsed_result.get('reason', '') if parsed_result else '',
                 "suggestion": parsed_result.get('suggestion', '') if parsed_result else '',
                 "examples": parsed_result.get('examples', []) if parsed_result else []

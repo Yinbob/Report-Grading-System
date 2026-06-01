@@ -1,5 +1,7 @@
 # Backend Setup Guide
 
+实现细节与全站路由、查重流水线说明见仓库根目录 **`docs/系统技术文档.md`**；快检/查重 **HTTP 与 `.env` 参数** 见 **`app/plagiarism/quick_check_parameters.md`**（相对本目录为 `app/plagiarism/...`）。
+
 ## 初始化数据库
 
 ### 方法1：从backend目录运行（推荐）
@@ -41,7 +43,7 @@ uvicorn app.main:app --reload --port 8000
 ## 环境配置
 
 1. 创建 `.env` 文件（参考 `.env.example`）
-2. 安装依赖：`pip install -r requirements.txt`
+2. 安装依赖：`pip install -r requirements.txt`（含查重流水线与 pytest；仅批改可跳过 Redis/Celery，但 pip 仍会安装 torch 等查重相关包）
 3. 初始化数据库：`python init_db.py`
 4. 启动服务器：`python run.py`
 

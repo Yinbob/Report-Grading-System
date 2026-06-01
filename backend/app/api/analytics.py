@@ -1,307 +1,31 @@
 """
 Analytics and statistics API routes
 """
-from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy.orm import Session, selectinload
-from sqlalchemy import func
+from sqlalchemy.orm import Session
 from datetime import datetime as dt
 import pandas as pd
 import io
 from app.database import get_db
-from app.models.assignment import Assignment
-from app.models.submission import Submission
-from app.models.grading import GradingResult
+from app.utils.common import normalize_upload_basename
 from app.utils.logger import get_logger
 
 router = APIRouter(prefix="/api/analytics", tags=["analytics"])
 logger = get_logger("analytics")
 
 
-@router.get("/assignment/{assignment_id}/summary")
-async def get_assignment_summary(
-    assignment_id: int,
-    db: Session = Depends(get_db)
-):
-    """Get assignment statistics summary"""
-    assignment = db.query(Assignment).filter(Assignment.id == assignment_id).first()
-    if not assignment:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Assignment not found"
-        )
-    
-    total_students = 0
-    
-    # Get submission stats
-    from app.models.submission import SubmissionStatus
-    
-    # 预加载grading_result关系，避免N+1查询
-    submissions_query = db.query(Submission).options(
-        selectinload(Submission.grading_result)
-    ).filter(
-        Submission.assignment_id == assignment_id
+def _teacher_doc_ids_with_batch_link(db: Session) -> set:
+    """已有 batch_grading_results 行关联的教师文档，不再从 metadata 重复导出。"""
+    from app.models.grading import BatchGradingResult
+
+    rows = (
+        db.query(BatchGradingResult.teacher_document_id)
+        .filter(BatchGradingResult.teacher_document_id.isnot(None))
+        .distinct()
+        .all()
     )
-    
-    # 使用数据库聚合计算提交数量（更高效）
-    submitted_count = submissions_query.filter(
-        Submission.status.in_([
-            SubmissionStatus.SUBMITTED,
-            SubmissionStatus.GRADED,
-            SubmissionStatus.COMPLETED
-        ])
-    ).count()
-    
-    # 使用JOIN查询已批改的数量（更高效）
-    graded_count = db.query(Submission).join(GradingResult).filter(
-        Submission.assignment_id == assignment_id
-    ).count()
-    
-    # Get average score
-    grading_results = db.query(GradingResult).join(Submission).filter(
-        Submission.assignment_id == assignment_id
-    ).all()
-    
-    avg_score = sum([gr.total_score for gr in grading_results]) / len(grading_results) if grading_results else 0
-    
-    return {
-        "total_students": total_students,
-        "submitted_count": submitted_count,
-        "not_submitted_count": total_students - submitted_count,
-        "graded_count": graded_count,
-        "average_score": round(avg_score, 2),
-        "submission_rate": round(submitted_count / total_students * 100, 2) if total_students > 0 else 0
-    }
-
-
-@router.get("/assignment/{assignment_id}/grade-distribution")
-async def get_grade_distribution(
-    assignment_id: int,
-    db: Session = Depends(get_db)
-):
-    """Get grade distribution"""
-    grading_results = db.query(GradingResult).join(Submission).filter(
-        Submission.assignment_id == assignment_id
-    ).all()
-    
-    # Create distribution bins
-    bins = [0, 60, 70, 80, 90, 100]
-    labels = ['0-59', '60-69', '70-79', '80-89', '90-100']
-    distribution = {label: 0 for label in labels}
-    
-    for gr in grading_results:
-        score = gr.total_score
-        if score < 60:
-            distribution['0-59'] += 1
-        elif score < 70:
-            distribution['60-69'] += 1
-        elif score < 80:
-            distribution['70-79'] += 1
-        elif score < 90:
-            distribution['80-89'] += 1
-        else:
-            distribution['90-100'] += 1
-    
-    return distribution
-
-
-@router.post("/export/grades")
-async def export_grades(
-    assignment_id: int,
-    db: Session = Depends(get_db)
-):
-    """Export grades to CSV"""
-    assignment = db.query(Assignment).filter(Assignment.id == assignment_id).first()
-    if not assignment:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Assignment not found"
-        )
-    
-    # Get all submissions with grading results - 预加载关系避免N+1查询
-    submissions = db.query(Submission).options(
-        selectinload(Submission.versions),
-        selectinload(Submission.grading_result)
-    ).filter(
-        Submission.assignment_id == assignment_id
-    ).all()
-    
-    # Build data
-    data = []
-    for submission in submissions:
-        row = {
-            '学号': '',
-            '姓名': '学生',
-            '状态': submission.status.value,
-                '提交时间': submission.versions[-1].submitted_at.strftime('%Y-%m-%d %H:%M:%S') if submission.versions and len(submission.versions) > 0 else '',
-        }
-        
-        if submission.grading_result:
-            gr = submission.grading_result
-
-            # 优先使用动态评分结果（manual_scores_json）
-            if gr.manual_scores_json:
-                try:
-                    import json
-                    manual_scores = json.loads(gr.manual_scores_json)
-
-                    # 映射常见章节类型到CSV列名
-                    section_mapping = {
-                        '专业术语列表': '专业术语',
-                        'terminology': '专业术语',
-                        '发展历史': '发展历史',
-                        'history': '发展历史',
-                        '相关理论、技术及算法介绍': '理论介绍',
-                        'theory': '理论介绍',
-                        '应用案例及分析': '应用案例',
-                        'application': '应用案例',
-                        '相关技术的未来发展趋势及我的评价': '未来趋势',
-                        'trends': '未来趋势',
-                        '参考文献': '参考文献',
-                        'references': '参考文献'
-                    }
-
-                    # 初始化各科目的分数（优先使用教师评分，没有则使用AI评分）
-                    scores = {
-                        '专业术语': '',
-                        '发展历史': '',
-                        '理论介绍': '',
-                        '应用案例': '',
-                        '未来趋势': '',
-                        '参考文献': ''
-                    }
-
-                    # 首先尝试从AI评分中获取默认值
-                    ai_scores = {}
-                    if gr.ai_analysis_json:
-                        try:
-                            from app.models.grading import GradingRule
-                            ai_analysis = json.loads(gr.ai_analysis_json)
-                            ai_sections = ai_analysis.get('sections', {})
-                            for section_name, section_data in ai_sections.items():
-                                if isinstance(section_data, dict):
-                                    deduction = section_data.get('score_deduction', 0)
-                                    grading_failed_ai = bool(section_data.get('grading_failed', False))
-                                    max_score = section_data.get('max_score')
-                                    
-                                    # 如果没有max_score，从规则中获取
-                                    if max_score is None or max_score == '':
-                                        rule = None
-                                        
-                                        # 先尝试精确匹配course_name
-                                        if assignment.course_name:
-                                            rule = db.query(GradingRule).filter(
-                                                GradingRule.section_type == section_name,
-                                                GradingRule.course_name == assignment.course_name,
-                                                GradingRule.is_active == True
-                                            ).first()
-                                        
-                                        # 如果找不到特定课程的规则，查找通用规则（course_name为None）
-                                        if not rule:
-                                            rule = db.query(GradingRule).filter(
-                                                GradingRule.section_type == section_name,
-                                                GradingRule.course_name.is_(None),
-                                                GradingRule.is_active == True
-                                            ).first()
-                                        
-                                        # 如果还是找不到，尝试不限制course_name（兼容性处理）
-                                        if not rule:
-                                            rule = db.query(GradingRule).filter(
-                                                GradingRule.section_type == section_name,
-                                                GradingRule.is_active == True
-                                            ).first()
-                                        
-                                        if rule and rule.max_score:
-                                            max_score = rule.max_score
-                                    
-                                    # 如果仍然没有max_score，使用默认值10分
-                                    if max_score is None or max_score == '':
-                                        logger.warning(f"无法找到章节 '{section_name}' 的评分规则，使用默认满分10分")
-                                        max_score = 10.0  # 获取失败时使用默认值10分
-                                    
-                                    if grading_failed_ai:
-                                        ai_score = 0.0
-                                    else:
-                                        ai_score = max(0, max_score - deduction)
-
-                                    # 映射到CSV列名
-                                    csv_column = None
-                                    if section_name in section_mapping:
-                                        csv_column = section_mapping[section_name]
-                                    else:
-                                        for orig_key, csv_key in section_mapping.items():
-                                            if section_name in orig_key or orig_key in section_name:
-                                                csv_column = csv_key
-                                                break
-
-                                    if csv_column:
-                                        ai_scores[csv_column] = ai_score
-                        except:
-                            pass
-
-                    # 使用AI评分作为默认值
-                    scores.update(ai_scores)
-
-                    # 从教师手动评分中提取分数（覆盖AI评分）
-                    for section_key, score_data in manual_scores.items():
-                        csv_column = None
-                        if section_key in section_mapping:
-                            csv_column = section_mapping[section_key]
-                        else:
-                            # 尝试反向查找
-                            for orig_key, csv_key in section_mapping.items():
-                                if section_key == orig_key or section_key in orig_key:
-                                    csv_column = csv_key
-                                    break
-
-                        if csv_column and csv_column in scores:
-                            manual_score = score_data.get('score', '') if isinstance(score_data, dict) else score_data
-                            scores[csv_column] = manual_score
-
-                    row.update(scores)
-
-                except (json.JSONDecodeError, TypeError) as e:
-                    logger.warning(f"解析动态评分失败: {e}")
-                    # 解析失败时，不添加评分列（保持为空）
-                    pass
-            else:
-                # 如果没有 manual_scores_json，不添加评分列（保持为空）
-                pass
-
-            row.update({
-                '总分': gr.total_score,
-                '批改时间': gr.created_at.strftime('%Y-%m-%d %H:%M:%S') if gr.created_at else '',
-            })
-        else:
-            row.update({
-                '专业术语': '',
-                '发展历史': '',
-                '理论介绍': '',
-                '应用案例': '',
-                '未来趋势': '',
-                '参考文献': '',
-                '总分': '',
-                '批改时间': '',
-            })
-        
-        data.append(row)
-    
-    # Create DataFrame
-    df = pd.DataFrame(data)
-    
-    # Convert to CSV
-    output = io.StringIO()
-    df.to_csv(output, index=False, encoding='utf-8-sig')
-    output.seek(0)
-    
-    return StreamingResponse(
-        io.BytesIO(output.getvalue().encode('utf-8-sig')),
-        media_type='text/csv',
-        headers={
-            'Content-Disposition': f'attachment; filename="grades_{assignment_id}_{dt.now().strftime("%Y%m%d")}.csv"'
-        }
-    )
+    return {r[0] for r in rows if r[0] is not None}
 
 
 @router.post("/export/deduction-table")
@@ -325,9 +49,13 @@ async def export_deduction_table(
         TeacherDocument.metadata_json.isnot(None),
         TeacherDocument.metadata_json != ''
     ).all()
-    
+
+    linked_teacher_ids = _teacher_doc_ids_with_batch_link(db)
+
     for doc in teacher_docs:
         try:
+            if doc.id in linked_teacher_ids:
+                continue
             metadata = json.loads(doc.metadata_json) if doc.metadata_json else {}
             grading_result = metadata.get('grading_result')
             if grading_result:
@@ -339,7 +67,13 @@ async def export_deduction_table(
                     'course_name': doc.course_name or '-',
                     'detailed_scores': detailed_scores
                 })
-        except:
+        except Exception as e:
+            logger.warning(
+                "导出扣分表：跳过教师文档 id=%s filename=%s，元数据异常: %s",
+                getattr(doc, "id", None),
+                getattr(doc, "filename", None),
+                e,
+            )
             continue
     
     # 获取BatchGradingResult的批改结果
@@ -412,14 +146,14 @@ async def export_deduction_table(
                     pass
 
             all_results.append({
-                'filename': batch_result.filename,
+                'filename': normalize_upload_basename(batch_result.filename),
                 'student_name': batch_result.student_name or '-',
                 'student_id': batch_result.student_id or '-',
                 'course_name': batch_result.course_name or '-',
                 'detailed_scores': detailed_scores
             })
         except Exception as e:
-            logger.error(f"处理批改结果失败: {batch_result.filename}, 错误: {str(e)}")
+            logger.error(f"处理批改结果失败: {normalize_upload_basename(batch_result.filename)}, 错误: {str(e)}")
             continue
     
     # 构建扣分表数据
@@ -490,9 +224,13 @@ async def export_score_table(
         TeacherDocument.metadata_json.isnot(None),
         TeacherDocument.metadata_json != ''
     ).all()
-    
+
+    linked_teacher_ids = _teacher_doc_ids_with_batch_link(db)
+
     for doc in teacher_docs:
         try:
+            if doc.id in linked_teacher_ids:
+                continue
             metadata = json.loads(doc.metadata_json) if doc.metadata_json else {}
             grading_result = metadata.get('grading_result')
             if grading_result:
@@ -506,7 +244,13 @@ async def export_score_table(
                     'total_score': grading_result.get('total_score', 0),
                     'detailed_scores': detailed_scores
                 })
-        except:
+        except Exception as e:
+            logger.warning(
+                "导出得分表：跳过教师文档 id=%s filename=%s，元数据异常: %s",
+                getattr(doc, "id", None),
+                getattr(doc, "filename", None),
+                e,
+            )
             continue
     
     # 获取BatchGradingResult的批改结果
@@ -541,7 +285,7 @@ async def export_score_table(
                 detailed_scores = nested_ai.get('detailed_scores', {})
 
             all_results.append({
-                'filename': batch_result.filename,
+                'filename': normalize_upload_basename(batch_result.filename),
                 'student_name': batch_result.student_name or '-',
                 'student_id': batch_result.student_id or '-',
                 'course_name': batch_result.course_name or '-',
@@ -549,7 +293,7 @@ async def export_score_table(
                 'detailed_scores': detailed_scores
             })
         except Exception as e:
-            logger.error(f"处理批改结果失败: {batch_result.filename}, 错误: {str(e)}")
+            logger.error(f"处理批改结果失败: {normalize_upload_basename(batch_result.filename)}, 错误: {str(e)}")
             continue
     
     # 构建得分表数据
@@ -623,9 +367,13 @@ async def export_all_reports(
         TeacherDocument.metadata_json.isnot(None),
         TeacherDocument.metadata_json != ''
     ).all()
-    
+
+    linked_teacher_ids = _teacher_doc_ids_with_batch_link(db)
+
     for doc in teacher_docs:
         try:
+            if doc.id in linked_teacher_ids:
+                continue
             metadata = json.loads(doc.metadata_json) if doc.metadata_json else {}
             grading_result = metadata.get('grading_result')
             if grading_result:
@@ -640,7 +388,13 @@ async def export_all_reports(
                     'grading_result': grading_result,
                     'created_at': doc.created_at
                 })
-        except:
+        except Exception as e:
+            logger.warning(
+                "批量导出报告：跳过教师文档 id=%s filename=%s，元数据异常: %s",
+                getattr(doc, "id", None),
+                getattr(doc, "filename", None),
+                e,
+            )
             continue
     
     # 获取BatchGradingResult的批改结果
@@ -677,18 +431,26 @@ async def export_all_reports(
                 'improvement_suggestions': batch_result.improvement_suggestions or ''
             }
             
+            _bn = normalize_upload_basename(batch_result.filename)
             all_results.append({
                 'type': 'batch_result',
                 'id': batch_result.id,
-                'filename': batch_result.filename,
+                'filename': _bn,
                 'student_name': batch_result.student_name or '学生',
                 'student_id': batch_result.student_id or '',
                 'course_name': batch_result.course_name or '课程',
-                'assignment_title': batch_result.filename.replace('.docx', '').replace('.pdf', ''),
+                'assignment_title': _bn.replace('.docx', '').replace('.pdf', ''),
                 'grading_result': grading_result,
                 'created_at': batch_result.created_at
             })
-        except:
+        except Exception as e:
+            logger.error(
+                "批量导出报告：跳过批改结果 id=%s filename=%s，错误: %s",
+                getattr(batch_result, "id", None),
+                getattr(batch_result, "filename", None),
+                e,
+                exc_info=True,
+            )
             continue
     
     if not all_results:

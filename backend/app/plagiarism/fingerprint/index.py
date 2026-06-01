@@ -46,6 +46,13 @@ def _tokenize(text: str) -> List[str]:
     return [w for w in jieba.lcut(text) if w.strip() and w not in _STOPWORDS and len(w) > 1]
 
 
+def text_for_word_level_similarity(raw: str) -> str:
+    tokens = _tokenize(raw or "")
+    if not tokens:
+        return (raw or "").strip()
+    return " ".join(tokens)
+
+
 def _text_to_simhash(text: str) -> int:
     """
     基于 jieba + TF 加权 + MurmurHash + 64 位加权投票生成 SimHash。

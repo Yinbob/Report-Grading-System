@@ -5,10 +5,6 @@ import re
 from typing import Dict, List
 from docx import Document
 from docx.shared import RGBColor
-from docx.oxml.ns import qn
-from docx.oxml import OxmlElement
-
-
 class DocumentConverter:
     """文档转换器 - 将Word文档转换为HTML预览"""
     

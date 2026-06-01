@@ -19,7 +19,7 @@ class FileProcessor:
     """Handle file uploads and processing"""
     
     def __init__(self):
-        self.upload_dir = Path(settings.UPLOAD_DIR)
+        self.upload_dir = Path(settings.UPLOAD_DIR).resolve()
         self.upload_dir.mkdir(parents=True, exist_ok=True)
     
     async def save_file(self, file_content: bytes, filename: str, subfolder: str = "") -> str:
@@ -52,7 +52,7 @@ class FileProcessor:
                 print(f"转换失败，将保存原始 .doc 文件: {str(e)}")
                 # 转换失败时仍保存原始文件
 
-        file_path = folder / safe_filename
+        file_path = (folder / safe_filename).resolve()
         async with aiofiles.open(file_path, 'wb') as f:
             await f.write(file_content)
 
@@ -286,6 +286,117 @@ class FileProcessor:
         paragraphs_per_page = 20
         return (start_from_page - 1) * paragraphs_per_page
     
+    def _resolve_docx_body_slice(
+        self, doc: Document, report_title: Optional[str] = None
+    ) -> Optional[tuple[int, Optional[int]]]:
+        """
+        与 DocumentStructureConverter 一致：题名+评阅人签字锚点裁切正文；
+        report_title 与批改相同，来自 MetadataExtractor.extract_from_filename（可选）。
+        """
+        try:
+            from app.core.document_structure.paper_body_slice import (
+                resolve_slice_from_title_and_signature,
+            )
+
+            slice_info = resolve_slice_from_title_and_signature(
+                doc, report_title=report_title
+            )
+            if slice_info and slice_info.get("paper_body_anchor_applied"):
+                content_start_idx = slice_info.get("content_start_idx")
+                content_end_idx = slice_info.get("content_end_idx")
+                if content_start_idx is None:
+                    return None
+                start_idx = content_start_idx + 1
+                return start_idx, content_end_idx
+        except Exception:
+            return None
+        return None
+
+    def _extract_text_from_docx_body(
+        self,
+        doc: Document,
+        start_paragraph: int = 0,
+        end_paragraph: Optional[int] = None,
+    ) -> str:
+        """
+        Extract DOCX text in the original document order, including tables.
+        """
+        para_map = {para._element: para for para in doc.paragraphs}
+        table_map = {table._element: table for table in doc.tables}
+
+        extracted: List[str] = []
+        paragraph_index = 0
+
+        for child in doc.element.body.iterchildren():
+            tag = getattr(child, "tag", "")
+            if tag.endswith("}p"):
+                para = para_map.get(child)
+                if para is None:
+                    continue
+                if paragraph_index >= start_paragraph and (
+                    end_paragraph is None or paragraph_index < end_paragraph
+                ):
+                    text = para.text.replace("\u00a0", " ").strip()
+                    if text:
+                        extracted.append(text)
+                paragraph_index += 1
+            elif tag.endswith("}tbl"):
+                if paragraph_index >= start_paragraph and (
+                    end_paragraph is None or paragraph_index < end_paragraph
+                ):
+                    table = table_map.get(child)
+                    if not table:
+                        continue
+                    table_markdown = self._table_to_markdown(table)
+                    if table_markdown:
+                        extracted.append("\n" + table_markdown + "\n")
+
+        return "\n".join(extracted).strip()
+
+    def _extract_notes_from_docx_bytes(self, content: bytes) -> str:
+        """
+        Extract footnotes/endnotes text from a DOCX (zip) payload.
+
+        说明：python-docx 不会把脚注/尾注当作 doc.paragraphs / doc.element.body 的一部分，
+        但很多 Word 文档（尤其是参考文献）会放在 endnotes/footnotes 里。
+        """
+        try:
+            import zipfile
+            from io import BytesIO
+        except Exception:
+            return ""
+
+        def read_member(zf: zipfile.ZipFile, name: str) -> str:
+            try:
+                data = zf.read(name)
+            except KeyError:
+                return ""
+            return data.decode("utf-8", errors="replace")
+
+        def xml_to_text(xml: str) -> str:
+            # very lightweight xml->text; good enough for reference lines
+            xml = xml.replace("\u00a0", " ")
+            xml = re.sub(r"<w:tab\\b[^>]*/>", "\t", xml)
+            xml = re.sub(r"</w:p>", "\n", xml)
+            xml = re.sub(r"</w:tr>", "\n", xml)
+            xml = re.sub(r"</w:tc>", " ", xml)
+            xml = re.sub(r"<[^>]+>", " ", xml)
+            xml = re.sub(r"\\s+", " ", xml)
+            return xml.strip()
+
+        try:
+            with zipfile.ZipFile(BytesIO(content), "r") as zf:
+                foot_xml = read_member(zf, "word/footnotes.xml")
+                end_xml = read_member(zf, "word/endnotes.xml")
+        except Exception:
+            return ""
+
+        foot_text = xml_to_text(foot_xml) if foot_xml else ""
+        end_text = xml_to_text(end_xml) if end_xml else ""
+
+        notes = "\n".join([t for t in (foot_text, end_text) if t])
+        return notes.strip()
+
     def extract_text_from_docx(self, file_path: str, start_from_page: int = 1) -> str:
         """
         Extract plain text from DOCX file
@@ -299,30 +410,33 @@ class FileProcessor:
         try:
             # read_docx已经包含了路径验证和存在性检查
             doc = self.read_docx(file_path)
-            paragraphs = []
-            
-            # 计算起始段落索引（估算方法：每页约20个段落）
-            paragraphs_per_page = 20
-            start_paragraph = (start_from_page - 1) * paragraphs_per_page
-            
-            # Extract paragraphs starting from the specified page
-            for i, para in enumerate(doc.paragraphs):
-                if i >= start_paragraph:
-                    text = para.text.strip()
-                    if text:
-                        paragraphs.append(text)
-            
-            # Extract table content and convert to Markdown format
-            for table in doc.tables:
-                # Convert table to Markdown format
-                table_markdown = self._table_to_markdown(table)
-                if table_markdown:
-                    paragraphs.append("\n" + table_markdown + "\n")
-            
-            # Filter out empty lines
-            paragraphs = [line for line in paragraphs if line.strip()]
-            
-            return '\n'.join(paragraphs)
+            from app.core.metadata_extractor.extractor import MetadataExtractor
+
+            fn_meta = MetadataExtractor().extract_from_filename(
+                os.path.basename(file_path) or ""
+            )
+            report_title = fn_meta.get("assignment_title")
+            slice_bounds = self._resolve_docx_body_slice(doc, report_title=report_title)
+            if slice_bounds is not None:
+                start_paragraph, end_paragraph = slice_bounds
+            else:
+                paragraphs_per_page = 20
+                start_paragraph = (start_from_page - 1) * paragraphs_per_page
+                end_paragraph = None
+
+            body_text = self._extract_text_from_docx_body(
+                doc,
+                start_paragraph=start_paragraph,
+                end_paragraph=end_paragraph,
+            )
+            try:
+                notes_text = self._extract_notes_from_docx_bytes(Path(file_path).read_bytes())
+            except Exception:
+                notes_text = ""
+
+            if notes_text:
+                return (body_text + "\n\n" + notes_text).strip()
+            return body_text
         except (FileNotFoundError, ValueError) as e:
             # 重新抛出文件不存在或格式错误
             raise
@@ -344,13 +458,19 @@ class FileProcessor:
         # 现在所有保存的文件都是 .docx 格式，直接提取
         return self.extract_text_from_docx(file_path, start_from_page)
     
-    def parse_docx_content(self, content: bytes, start_from_page: int = 1) -> str:
+    def parse_docx_content(
+        self,
+        content: bytes,
+        start_from_page: int = 1,
+        filename: Optional[str] = None,
+    ) -> str:
         """
         Parse DOCX file content from bytes
 
         Args:
             content: DOCX file content as bytes
             start_from_page: Start parsing from this page (1-indexed)
+            filename: 可选；若提供则与自动批改相同，从文件名解析 report_title 参与正文锚点裁切
 
         Returns:
             Extracted text content
@@ -360,30 +480,42 @@ class FileProcessor:
         if not is_valid:
             raise ValueError(f"DOCX文件验证失败: {error_msg}")
 
+        report_title = None
+        if filename:
+            from app.core.metadata_extractor.extractor import MetadataExtractor
+
+            fn_meta = MetadataExtractor().extract_from_filename(
+                os.path.basename(filename) or ""
+            )
+            report_title = fn_meta.get("assignment_title")
+
         try:
             # 尝试使用python-docx解析
             doc = Document(BytesIO(content))
-            full_text = []
 
-            # 计算起始段落索引（估算方法：每页约20个段落）
-            paragraphs_per_page = 20
-            start_paragraph = (start_from_page - 1) * paragraphs_per_page
+            slice_bounds = None
+            try:
+                slice_bounds = self._resolve_docx_body_slice(doc, report_title=report_title)
+            except Exception:
+                slice_bounds = None
 
-            # Process paragraphs
-            for i, para in enumerate(doc.paragraphs):
-                if i >= start_paragraph and para.text.strip():
-                    full_text.append(para.text)
+            if slice_bounds is not None:
+                start_paragraph, end_paragraph = slice_bounds
+            else:
+                paragraphs_per_page = 20
+                start_paragraph = (start_from_page - 1) * paragraphs_per_page
+                end_paragraph = None
 
-            # Process tables - convert to Markdown format
-            for table in doc.tables:
-                table_markdown = self._table_to_markdown(table)
-                if table_markdown:
-                    full_text.append("\n" + table_markdown + "\n")
+            result = self._extract_text_from_docx_body(
+                doc,
+                start_paragraph=start_paragraph,
+                end_paragraph=end_paragraph,
+            )
 
-            # Filter empty lines
-            full_text = [line for line in full_text if line.strip()]
+            notes_text = self._extract_notes_from_docx_bytes(content)
+            if notes_text:
+                result = (result + "\n\n" + notes_text).strip()
 
-            result = '\n'.join(full_text)
             if not result.strip():
                 raise ValueError("解析后文档内容为空")
 
@@ -427,8 +559,8 @@ class FileProcessor:
                 else:
                     raise ValueError(f"DOC文件转换为DOCX失败: {error_msg}")
 
-        # 解析转换后的 .docx 内容
-        return self.parse_docx_content(content, start_from_page)
+        # 解析转换后的 .docx 内容（与批改一致：带文件名题目参与裁切）
+        return self.parse_docx_content(content, start_from_page, filename=filename)
     
     
     def extract_tables_from_docx(self, file_path: str) -> list:

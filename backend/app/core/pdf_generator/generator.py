@@ -260,15 +260,8 @@ class PDFReportGenerator:
                 max_score_item = score_info.get('max_score')
                 deduction = score_info.get('deduction')
 
-                if _grading_failed_truthy(score_info):
-                    try:
-                        max_score_item = float(max_score_item) if max_score_item not in (None, '') else 10.0
-                    except (TypeError, ValueError):
-                        max_score_item = 10.0
-                    max_score_item = max_score_item if max_score_item > 0 else 10.0
-                    score = 0.0
-                    deduction = max_score_item
-                elif score is None or max_score_item is None:
+                # grading_failed 时与合并层一致：按 detailed_scores 中的得分/扣分展示（失败节为满分），不强制 0 分
+                if score is None or max_score_item is None:
                     # 如果score或max_score无效，跳过这一项
                     continue
 
@@ -306,7 +299,11 @@ class PDFReportGenerator:
                     deduction = 10.0
 
                 reason = score_info.get('reason', '') or score_info.get('comment', '')
-                
+                if _grading_failed_truthy(score_info):
+                    prefix = "【AI批改失败，请人工复核】"
+                    if prefix not in (reason or ""):
+                        reason = f"{prefix}{reason}" if reason else prefix
+
                 # 将文本转换为Paragraph对象，支持自动换行
                 section_name_para = Paragraph(escape_html(section_name), table_text_style)
                 reason_para = Paragraph(escape_html(reason), table_text_style) if reason else Paragraph('', table_text_style)

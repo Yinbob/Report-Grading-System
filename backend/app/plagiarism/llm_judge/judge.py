@@ -128,6 +128,3 @@ class LLMJudge:
                     last_err = e
                     time.sleep(2 ** attempt)
             raise LLMJudgeError(f"重试 {self.max_retries} 次后仍失败: {last_err}", cause=last_err)
-
-    def set_paper_id(self, paper_id: str) -> None:
-        self._call_count["default"] = self._call_count.get(paper_id, 0)
