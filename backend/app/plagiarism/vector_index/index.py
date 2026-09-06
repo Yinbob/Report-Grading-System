@@ -42,9 +42,25 @@ def _id_map_path() -> Path:
     return _index_dir() / "id_map.json"
 
 
-def _load_index(dim: int) -> faiss.IndexFlatIP:
-    idx_path = _index_path()
-    _index_dir().mkdir(parents=True, exist_ok=True)
+# ---- 辅助模型索引路径 ----
+def _index_dir_2() -> Path:
+    base = Path(settings.UPLOAD_DIR)
+    return base / "plagiarism_index_2"
+
+
+def _index_path_2() -> Path:
+    return _index_dir_2() / "faiss.index"
+
+
+def _id_map_path_2() -> Path:
+    return _index_dir_2() / "id_map.json"
+
+
+def _load_index(dim: int, idx_path: Optional[Path] = None) -> faiss.IndexFlatIP:
+    if idx_path is None:
+        idx_path = _index_path()
+    index_dir = idx_path.parent
+    index_dir.mkdir(parents=True, exist_ok=True)
     if idx_path.exists():
         try:
             index = faiss.read_index(str(idx_path))
@@ -54,12 +70,13 @@ def _load_index(dim: int) -> faiss.IndexFlatIP:
     return faiss.IndexFlatIP(dim)
 
 
-def _load_id_map() -> Dict[str, Dict[str, Any]]:
-    path = _id_map_path()
-    if not path.exists():
+def _load_id_map(id_map_path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
+    if id_map_path is None:
+        id_map_path = _id_map_path()
+    if not id_map_path.exists():
         return {}
     try:
-        with path.open("r", encoding="utf-8") as f:
+        with id_map_path.open("r", encoding="utf-8") as f:
             data = json.load(f)
         return {str(k): v for k, v in data.items()}
     except Exception as e:
@@ -67,10 +84,19 @@ def _load_id_map() -> Dict[str, Dict[str, Any]]:
         return {}
 
 
-def _save_index_and_map(index: faiss.IndexFlatIP, id_map: Dict[str, Dict[str, Any]]) -> None:
-    _index_dir().mkdir(parents=True, exist_ok=True)
-    faiss.write_index(index, str(_index_path()))
-    with _id_map_path().open("w", encoding="utf-8") as f:
+def _save_index_and_map(
+    index: faiss.IndexFlatIP,
+    id_map: Dict[str, Dict[str, Any]],
+    idx_path: Optional[Path] = None,
+    id_map_path: Optional[Path] = None,
+) -> None:
+    if idx_path is None:
+        idx_path = _index_path()
+    if id_map_path is None:
+        id_map_path = _id_map_path()
+    idx_path.parent.mkdir(parents=True, exist_ok=True)
+    faiss.write_index(index, str(idx_path))
+    with id_map_path.open("w", encoding="utf-8") as f:
         json.dump(id_map, f, ensure_ascii=False)
 
 
@@ -84,27 +110,46 @@ class VectorIndex:
         self,
         top_k: Optional[int] = None,
         dim: Optional[int] = None,
+        index_dir: Optional[Path] = None,
     ):
         self.top_k = top_k or settings.PLAGIARISM_VECTOR_TOP_K
         self.dim = dim or settings.PLAGIARISM_MILVUS_DIM
+        self._custom_index_dir = index_dir
+
+    def _get_index_dir(self) -> Path:
+        if self._custom_index_dir:
+            return self._custom_index_dir
+        return _index_dir()
+
+    def _get_index_path(self) -> Path:
+        return self._get_index_dir() / "faiss.index"
+
+    def _get_id_map_path(self) -> Path:
+        return self._get_index_dir() / "id_map.json"
 
     def insert(
         self,
         paper_id: str,
         texts: List[str],
         para_types: Optional[List[str]] = None,
+        emb_service: Any = None,
     ) -> None:
         if not texts:
             return
-        from app.plagiarism.embedding import EmbeddingService
+        idx_path = self._get_index_path()
+        id_map_path = self._get_id_map_path()
 
         with _lock:
             with layer_timer(logger, "vector_insert", {"paper_id": paper_id, "n": len(texts)}):
                 try:
-                    index = _load_index(self.dim)
-                    id_map = _load_id_map()
+                    index = _load_index(self.dim, idx_path)
+                    id_map = _load_id_map(id_map_path)
 
-                    emb = EmbeddingService()
+                    if emb_service is None:
+                        from app.plagiarism.embedding import EmbeddingService
+                        emb = EmbeddingService()
+                    else:
+                        emb = emb_service
                     vectors = emb.encode(texts)
                     if vectors.shape[1] != self.dim:
                         raise VectorIndexError(
@@ -127,7 +172,7 @@ class VectorIndex:
                             "para_type": t,
                         }
 
-                    _save_index_and_map(index, id_map)
+                    _save_index_and_map(index, id_map, idx_path, id_map_path)
                     _invalidate_valid_paper_ids_cache()
                 except Exception as e:
                     raise VectorIndexError(f"写入向量索引失败: {e}", cause=e)
@@ -165,11 +210,13 @@ class VectorIndex:
             search_k = top_k * 8
         if query_vec.ndim == 1:
             query_vec = query_vec.reshape(1, -1)
+        idx_path = self._get_index_path()
+        id_map_path = self._get_id_map_path()
         with _lock:
             with layer_timer(logger, "vector_search", {"top_k": search_k}):
                 try:
-                    index = _load_index(self.dim)
-                    id_map = _load_id_map()
+                    index = _load_index(self.dim, idx_path)
+                    id_map = _load_id_map(id_map_path)
                     if index.ntotal == 0:
                         return []
                     if query_vec.shape[1] != self.dim:
@@ -210,15 +257,15 @@ class VectorIndex:
         query_texts: List[str],
         top_k: Optional[int] = None,
         filter_ids: Optional[Set[str]] = None,
+        emb_service: Any = None,
     ) -> List[SearchResult]:
-        """
-        对多个查询文本分别检索，合并去重后返回最高分的前 top_k。
-        """
         if not query_texts:
             return []
-        from app.plagiarism.embedding import EmbeddingService
-        emb = EmbeddingService()
-        # 批量编码查询文本，减少重复模型调用
+        if emb_service is None:
+            from app.plagiarism.embedding import EmbeddingService
+            emb = EmbeddingService()
+        else:
+            emb = emb_service
         norm_query_texts = [qt[:8000] for qt in query_texts]
         try:
             query_vecs = emb.encode(norm_query_texts)
@@ -249,19 +296,16 @@ class VectorIndex:
         return merged[:final_top_k]
 
     def delete_by_paper_id(self, paper_id: str) -> None:
-        """
-        从 id_map 中移除指定 paper_id 的条目，并重建索引文件。
-        由于 IndexFlatIP 不支持原地删除，这里采用“重新构建”的方式。
-        """
+        idx_path = self._get_index_path()
+        id_map_path = self._get_id_map_path()
         with _lock:
             with layer_timer(logger, "vector_delete_by_paper", {"paper_id": paper_id}):
-                idx_path = _index_path()
                 if not idx_path.exists():
                     return
 
                 try:
-                    index = _load_index(self.dim)
-                    id_map = _load_id_map()
+                    index = _load_index(self.dim, idx_path)
+                    id_map = _load_id_map(id_map_path)
                     if not id_map or index.ntotal == 0:
                         return
 
@@ -284,7 +328,7 @@ class VectorIndex:
                         except OSError:
                             pass
                         try:
-                            os.remove(str(_id_map_path()))
+                            os.remove(str(id_map_path))
                         except OSError:
                             pass
                         _invalidate_valid_paper_ids_cache()
@@ -307,7 +351,58 @@ class VectorIndex:
                     for internal_id, meta in enumerate(kept_items):
                         new_id_map[str(internal_id)] = meta
 
-                    _save_index_and_map(new_index, new_id_map)
+                    _save_index_and_map(new_index, new_id_map, idx_path, id_map_path)
                     _invalidate_valid_paper_ids_cache()
                 except Exception as e:
                     raise VectorIndexError(f"删除向量索引失败: {e}", cause=e)
+
+
+class DualVectorIndex:
+    def __init__(
+        self,
+        top_k: Optional[int] = None,
+    ):
+        self.top_k = top_k or settings.PLAGIARISM_VECTOR_TOP_K
+        self.primary = VectorIndex(top_k=top_k, dim=settings.PLAGIARISM_MILVUS_DIM)
+        dim_2 = getattr(settings, "PLAGIARISM_MILVUS_DIM_2", None)
+        if dim_2:
+            self.secondary = VectorIndex(
+                top_k=top_k,
+                dim=dim_2,
+                index_dir=_index_dir_2(),
+            )
+        else:
+            self.secondary = None
+
+    def search_both(
+        self,
+        query_chunks: List[str],
+        top_k: Optional[int] = None,
+        filter_ids: Optional[Set[str]] = None,
+    ) -> Tuple[List[SearchResult], List[SearchResult]]:
+        from app.plagiarism.embedding import EmbeddingService, EmbeddingService2
+        results_1 = self.primary.search_multi_texts(
+            query_chunks, top_k, filter_ids, emb_service=EmbeddingService()
+        )
+        results_2 = []
+        if self.secondary:
+            results_2 = self.secondary.search_multi_texts(
+                query_chunks, top_k, filter_ids, emb_service=EmbeddingService2()
+            )
+        return results_1, results_2
+
+    def insert_both(
+        self,
+        paper_id: str,
+        texts: List[str],
+        para_types: Optional[List[str]] = None,
+    ) -> None:
+        from app.plagiarism.embedding import EmbeddingService, EmbeddingService2
+        self.primary.insert(paper_id, texts, para_types, emb_service=EmbeddingService())
+        if self.secondary:
+            self.secondary.insert(paper_id, texts, para_types, emb_service=EmbeddingService2())
+
+    def delete_both(self, paper_id: str) -> None:
+        self.primary.delete_by_paper_id(paper_id)
+        if self.secondary:
+            self.secondary.delete_by_paper_id(paper_id)

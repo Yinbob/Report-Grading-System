@@ -1,14 +1,18 @@
-import React, { useState, useEffect, useRef } from 'react'
+import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
-import { Card, Row, Col, Form, InputNumber, Input, Button, Collapse, message, Space, Tag, Descriptions, Modal, Alert, Affix } from 'antd'
+import { Card, Row, Col, Form, InputNumber, Input, Button, Collapse, message, Space, Tag, Descriptions, Modal, Alert, Affix, Tabs } from 'antd'
 import { ArrowLeftOutlined, CheckOutlined, CloseOutlined, EditOutlined, ReloadOutlined, FileTextOutlined } from '@ant-design/icons'
 import api, { getErrorMessage } from '../../services/api'
+import { downloadBlob } from '../../utils/blobDownload'
+import PageHeader from '../../components/PageHeader'
 import {
   ruleDisplayLabel,
   sortGradingRulesByPriority,
   placeholderAiSectionForRule,
   buildMatchedSectionsForDisplay,
 } from '../../utils/gradingRuleDisplay'
+
+import { WorkspaceSkeleton } from '../../components/PageSkeleton'
 
 const { Panel } = Collapse
 const { TextArea } = Input
@@ -774,60 +778,24 @@ const GradingWorkspace = () => {
 
   const handleExportPDF = async () => {
     try {
-      if (isDocumentMode) {
-        // 文档模式：从文档metadata获取批改结果，导出为PDF
-        if (!aiResult?.grading_result) {
-          message.warning('暂无批改结果可导出')
-          return
-        }
-        // 使用PDF导出API
-        const gradingResult = aiResult.grading_result
-        const response = await api.post('/export/score-result-pdf', {
-          filename: document?.filename || '批改结果',
-          score_result: {
-            score: gradingResult.total_score || 0,
-            detailed_scores: gradingResult.detailed_scores || {},
-            suggestion: gradingResult.improvement_suggestions || ''
-          }
-        }, {
-          responseType: 'blob'
-        })
-        
-        const url = window.URL.createObjectURL(new Blob([response.data], { type: 'application/pdf' }))
-        const link = window.document.createElement('a')
-        link.href = url
-        link.setAttribute('download', `${document?.filename || '批改结果'}_评分结果.pdf`)
-        window.document.body.appendChild(link)
-        link.click()
-        link.remove()
-        window.URL.revokeObjectURL(url)
-        message.success('导出成功')
-      } else if (isBatchResultMode) {
-        if (!aiResult?.grading_result) {
-          message.warning('暂无批改结果可导出')
-          return
-        }
-        const gradingResult = aiResult.grading_result
-        const response = await api.post('/export/score-result-pdf', {
-          filename: batchResult?.filename || '批改结果',
-          score_result: {
-            score: gradingResult.total_score || 0,
-            detailed_scores: gradingResult.detailed_scores || {},
-            suggestion: gradingResult.improvement_suggestions || ''
-          }
-        }, {
-          responseType: 'blob'
-        })
-        const url = window.URL.createObjectURL(new Blob([response.data], { type: 'application/pdf' }))
-        const link = window.document.createElement('a')
-        link.href = url
-        link.setAttribute('download', `${batchResult?.filename || '批改结果'}_评分结果.pdf`)
-        window.document.body.appendChild(link)
-        link.click()
-        link.remove()
-        window.URL.revokeObjectURL(url)
-        message.success('导出成功')
+      const getFilename = () => isDocumentMode ? document?.filename : batchResult?.filename
+
+      if (!aiResult?.grading_result) {
+        message.warning('暂无批改结果可导出')
+        return
       }
+      const gradingResult = aiResult.grading_result
+      const response = await api.post('/export/score-result-pdf', {
+        filename: getFilename() || '批改结果',
+        score_result: {
+          score: gradingResult.total_score || 0,
+          detailed_scores: gradingResult.detailed_scores || {},
+          suggestion: gradingResult.improvement_suggestions || ''
+        }
+      }, { responseType: 'blob' })
+
+      downloadBlob(response, `${getFilename() || '批改结果'}_评分结果.pdf`)
+      message.success('导出成功')
     } catch (error) {
       console.error('导出失败:', error)
       message.error('导出失败：' + getErrorMessage(error))
@@ -835,7 +803,7 @@ const GradingWorkspace = () => {
   }
 
   if (loading) {
-    return <div style={{ textAlign: 'center', padding: '50px' }}>加载中...</div>
+    return <WorkspaceSkeleton />
   }
 
   /** 左右主栏统一高度：与视口对齐，右侧超出时在栏内滚动 */
@@ -852,15 +820,15 @@ const GradingWorkspace = () => {
 
   return (
     <div style={{ paddingBottom: 80 }}>
-      <div style={{ marginBottom: 16, display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
-        <Button
-          icon={<ArrowLeftOutlined />}
-          onClick={() => navigate('/teacher/grading')}
-        >
-          返回
-        </Button>
-        <h2 style={{ margin: 0 }}>批改工作台</h2>
-      </div>
+      <PageHeader
+        title="批改工作台"
+        subtitle={isDocumentMode ? `文档: ${document?.filename || documentId}` : `批量结果: ${batchResult?.filename || batchResultId}`}
+        extra={
+          <Button icon={<ArrowLeftOutlined />} onClick={() => navigate('/teacher/grading')}>
+            返回
+          </Button>
+        }
+      />
 
       <Row gutter={[16, 16]} align="stretch">
         <Col xs={24} xl={14} xxl={15} style={{ display: 'flex' }}>
@@ -924,352 +892,318 @@ const GradingWorkspace = () => {
             style={{
               display: 'flex',
               flexDirection: 'column',
-              gap: 16,
               flex: 1,
               width: '100%',
               minHeight: workspaceStemHeight,
               maxHeight: workspaceStemHeight,
-              overflowY: 'auto',
-              paddingRight: 2,
+              overflowY: 'visible',
+              background: '#fff',
+              borderRadius: 12,
+              border: '1px solid #F1F5F9',
             }}
           >
-          <Card 
-            title="学生信息" 
-            extra={
-              <Button 
-                type="link" 
-                icon={<EditOutlined />} 
-                size="small"
-                onClick={handleEditMetadata}
-              >
-                编辑元数据
-              </Button>
-            }
-          >
-            <Descriptions column={1} size="small">
-              <Descriptions.Item label="姓名">
-                {isBatchResultMode ? (batchResult?.student_name || '-') : (document?.student_name || document?.author || '-')}
-              </Descriptions.Item>
-              <Descriptions.Item label="学号">
-                {isBatchResultMode ? (batchResult?.student_id || '-') : (document?.student_id || '-')}
-              </Descriptions.Item>
-              <Descriptions.Item label="课程名称">
-                {isBatchResultMode ? (batchResult?.course_name || '-') : (document?.course_name || '-')}
-              </Descriptions.Item>
-              {isBatchResultMode && batchResult?.filename && (
-                <Descriptions.Item label="文件名">{batchResult.filename}</Descriptions.Item>
-              )}
-              {isDocumentMode && document?.filename && (
-                <Descriptions.Item label="文件名">{document.filename}</Descriptions.Item>
-              )}
-              {isDocumentMode && (
-                <>
-                  <Descriptions.Item label="文档标题">
-                    {document?.title || document?.filename || '-'}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="页数">
-                    {document?.page_count || '-'}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="字数">
-                    {document?.word_count ? document.word_count.toLocaleString() : '-'}
-                  </Descriptions.Item>
-                </>
-              )}
-              {metadata?.document_title && (
-                <Descriptions.Item label="文档标题">
-                  {metadata.document_title}
-                </Descriptions.Item>
-              )}
-            </Descriptions>
-          </Card>
-
-          {gradingStatus === 'grading' && !aiResult && (
-            <Card title="批改状态">
-              <Alert
-                message="正在自动批改中..."
-                description="AI正在分析文档内容，请稍候。批改完成后会自动更新结果。"
-                type="info"
-                icon={<ReloadOutlined spin />}
-                showIcon
-              />
-            </Card>
-          )}
-
-          <Card title="教师批改">
-            <Form 
-              id="grading-workspace-form"
-              form={form} 
-              onFinish={handleSubmit} 
-              layout="vertical"
-              onValuesChange={(changedValues, allValues) => {
-                if (gradingRules.length > 0) {
-                  setTotalScore(sumWeightedScoresFromRules(allValues, gradingRules))
-                }
-              }}
-            >
-              {(() => {
-                const getAiScore = (sectionType) => {
-                  const rule = gradingRules.find((r) => r.section_type === sectionType)
-                  const maxScore = rule?.max_score ?? 10
-                  const ds = aiResult?.grading_result?.detailed_scores?.[sectionType]
-                  if (ds && typeof ds.score === 'number') {
-                    return ds.score
-                  }
-                  const raw = aiResult?.ai_analysis?.sections?.[sectionType]
-                  const section = raw || (rule ? placeholderAiSectionForRule(rule.max_score) : null)
-                  if (!section) return null
-                  if (section.grading_failed) return maxScore
-                  const deduction = Math.min(Number(section.score_deduction) || 0, maxScore)
-                  return Math.max(0, maxScore - deduction)
-                }
-
-                const getAiComment = (sectionType) => {
-                  const rule = gradingRules.find((r) => r.section_type === sectionType)
-                  const raw = aiResult?.ai_analysis?.sections?.[sectionType]
-                  const section = raw || (rule ? placeholderAiSectionForRule(rule.max_score) : null)
-                  if (!section) return null
-                  return section.suggestion || section.reason || ''
-                }
-                
-                if (gradingRules.length > 0) {
-                  return gradingRules.map(rule => {
-                    const sectionType = rule.section_type
-                    const maxScore = rule.max_score || 10.0
-                    const aiScore = getAiScore(sectionType)
-                    const aiComment = getAiComment(sectionType)
-                    const aiStored = aiSuggestionForDisplay(manualScoresCache[sectionType])
-                    const aiHint = aiStored || aiComment
-                    
-                    return (
-                      <div key={rule.id} style={{ marginBottom: 16, padding: 12, border: '1px solid #f0f0f0', borderRadius: 4 }}>
-                        <Form.Item 
-                          name={`score_${sectionType}`} 
-                          label={
-                            <Space>
-                              <span><strong>{ruleDisplayLabel(rule, sectionType)}</strong>（满分 {maxScore} 分）</span>
-                              {aiScore !== null && (
-                                <Tag color="blue" style={{ cursor: 'pointer' }} onClick={() => {
-                                  form.setFieldsValue({ [`score_${sectionType}`]: aiScore })
-                                  if (aiComment) {
-                                    form.setFieldsValue({ [`comment_${sectionType}`]: aiComment })
-                                  }
-                                }}>
-                                  AI建议: {aiScore.toFixed(1)}分
-                                </Tag>
-                              )}
-                            </Space>
-                          }
-                          rules={[{ required: true, message: `请输入${ruleDisplayLabel(rule, sectionType)}的分数` }]}
+            <Tabs
+              defaultActiveKey="grading"
+              size="small"
+              style={{ height: '100%', display: 'flex', flexDirection: 'column' }}
+              tabBarStyle={{ padding: '0 16px', marginBottom: 0, borderBottom: '1px solid #F1F5F9' }}
+              items={[
+                {
+                  key: 'grading',
+                  label: '评分',
+                  children: (
+                    <div style={{ padding: '0 4px 16px', overflowY: 'auto', maxHeight: `calc(${workspaceStemHeight} - 124px)` }}>
+                      <Card title="教师批改" size="small" style={{ marginBottom: 16 }}>
+                        <Form
+                          id="grading-workspace-form"
+                          form={form}
+                          onFinish={handleSubmit}
+                          layout="vertical"
+                          onValuesChange={(changedValues, allValues) => {
+                            if (gradingRules.length > 0) {
+                              setTotalScore(sumWeightedScoresFromRules(allValues, gradingRules))
+                            }
+                          }}
                         >
-                          <InputNumber 
-                            min={0} 
-                            max={maxScore} 
-                            step={0.1} 
-                            style={{ width: '100%' }}
-                            precision={1}
-                          />
-                        </Form.Item>
-                        
-                        {aiHint ? (
-                          <div style={{ fontSize: 12, color: '#666', marginBottom: 8, padding: 8, background: '#fafafa', borderRadius: 4 }}>
-                            <strong>AI 改进建议：</strong>
-                            <span style={{ marginLeft: 6 }}>{aiHint}</span>
-                          </div>
-                        ) : null}
-                        
-                        <Form.Item 
-                          name={`comment_${sectionType}`} 
-                          label={`${ruleDisplayLabel(rule, sectionType)} - 教师评语`}
-                        >
-                          <TextArea 
-                            rows={3} 
-                            placeholder={`教师评语（与上方 AI 建议区分）`}
-                          />
-                        </Form.Item>
-                        
-                        {rule.description && (
-                          <div style={{ fontSize: '12px', color: '#999', marginTop: -8, marginBottom: 8 }}>
-                            {rule.description}
-                          </div>
-                        )}
-                      </div>
-                    )
-                  })
-                } else {
-                  return (
-                    <Alert
-                      message="未找到评分规则"
-                      description="请先在规则配置页面创建并启用评分规则"
-                      type="warning"
-                      showIcon
-                    />
-                  )
-                }
-              })()}
-              
-              {gradingRules.length > 0 && (
-                <Form.Item label="总分预览">
-                  <div style={{ padding: '12px', backgroundColor: '#f5f5f5', borderRadius: 4 }}>
-                    <div style={{ fontSize: '18px', fontWeight: 'bold', color: '#1890ff' }}>
-                      总分: {totalScore.toFixed(2)} 分
-                    </div>
-                    <div style={{ fontSize: '12px', color: '#999', marginTop: 4 }}>
-                      （各章节得分 × 对应权重 之和，与自动批改一致）
-                    </div>
-                  </div>
-                </Form.Item>
-              )}
-              
-              <Form.Item name="overall_comment" label="总体评语" initialValue={isDocumentMode ? (aiResult?.grading_result?.improvement_suggestions || '') : (isBatchResultMode ? (batchResult?.overall_comment || aiResult?.grading_result?.improvement_suggestions || '') : '')}>
-                <TextArea
-                  rows={4}
-                  placeholder="输入总体评语"
-                />
-              </Form.Item>
-            </Form>
-          </Card>
+                          {(() => {
+                            const getAiScore = (sectionType) => {
+                              const rule = gradingRules.find((r) => r.section_type === sectionType)
+                              const maxScore = rule?.max_score ?? 10
+                              const ds = aiResult?.grading_result?.detailed_scores?.[sectionType]
+                              if (ds && typeof ds.score === 'number') return ds.score
+                              const raw = aiResult?.ai_analysis?.sections?.[sectionType]
+                              const section = raw || (rule ? placeholderAiSectionForRule(rule.max_score) : null)
+                              if (!section) return null
+                              if (section.grading_failed) return maxScore
+                              const deduction = Math.min(Number(section.score_deduction) || 0, maxScore)
+                              return Math.max(0, maxScore - deduction)
+                            }
+                            const getAiComment = (sectionType) => {
+                              const rule = gradingRules.find((r) => r.section_type === sectionType)
+                              const raw = aiResult?.ai_analysis?.sections?.[sectionType]
+                              const section = raw || (rule ? placeholderAiSectionForRule(rule.max_score) : null)
+                              if (!section) return null
+                              return section.suggestion || section.reason || ''
+                            }
+                            if (gradingRules.length > 0) {
+                              return gradingRules.map(rule => {
+                                const sectionType = rule.section_type
+                                const maxScore = rule.max_score || 10.0
+                                const aiScore = getAiScore(sectionType)
+                                const aiComment = getAiComment(sectionType)
+                                const aiStored = aiSuggestionForDisplay(manualScoresCache[sectionType])
+                                const aiHint = aiStored || aiComment
+                                return (
+                                  <div key={rule.id} style={{ marginBottom: 16, padding: 12, border: '1px solid #F1F5F9', borderRadius: 8 }}>
+                                    <Form.Item
+                                      name={`score_${sectionType}`}
+                                      label={
+                                        <Space>
+                                          <span><strong>{ruleDisplayLabel(rule, sectionType)}</strong>（满分 {maxScore} 分）</span>
+                                          {aiScore !== null && (
+                                            <Tag color="blue" style={{ cursor: 'pointer' }} onClick={() => {
+                                              form.setFieldsValue({ [`score_${sectionType}`]: aiScore })
+                                              if (aiComment) {
+                                                form.setFieldsValue({ [`comment_${sectionType}`]: aiComment })
+                                              }
+                                            }}>
+                                              AI建议: {aiScore.toFixed(1)}分
+                                            </Tag>
+                                          )}
+                                        </Space>
+                                      }
+                                      rules={[{ required: true, message: `请输入${ruleDisplayLabel(rule, sectionType)}的分数` }]}
+                                    >
+                                      <InputNumber min={0} max={maxScore} step={0.1} style={{ width: '100%' }} precision={1} />
+                                    </Form.Item>
+                                    {aiHint ? (
+                                      <div style={{ fontSize: 12, color: 'var(--color-text-secondary)', marginBottom: 8, padding: 8, background: 'var(--color-bg-secondary)', borderRadius: 6 }}>
+                                        <strong>AI 改进建议：</strong>
+                                        <span style={{ marginLeft: 6 }}>{aiHint}</span>
+                                      </div>
+                                    ) : null}
+                                    <Form.Item name={`comment_${sectionType}`} label={`${ruleDisplayLabel(rule, sectionType)} - 教师评语`}>
+                                      <TextArea rows={3} placeholder="教师评语（与上方 AI 建议区分）" />
+                                    </Form.Item>
+                                    {rule.description && (
+                                      <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginTop: -8, marginBottom: 8 }}>
+                                        {rule.description}
+                                      </div>
+                                    )}
+                                  </div>
+                                )
+                              })
+                            } else {
+                              return (
+                                <Alert
+                                  message="未找到评分规则"
+                                  description="请先在规则配置页面创建并启用评分规则"
+                                  type="warning"
+                                  showIcon
+                                />
+                              )
+                            }
+                          })()}
+                          {gradingRules.length > 0 && (
+                            <Form.Item label="总分预览">
+                              <div style={{ padding: 12, background: '#F8FAFC', borderRadius: 8 }}>
+                                <div style={{ fontSize: 18, fontWeight: 'bold', color: 'var(--color-primary)' }}>
+                                  总分: {totalScore.toFixed(2)} 分
+                                </div>
+                                <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginTop: 4 }}>
+                                  各章节得分之和，与自动批改一致
+                                </div>
+                              </div>
+                            </Form.Item>
+                          )}
+                          <Form.Item name="overall_comment" label="总体评语" initialValue={isDocumentMode ? (aiResult?.grading_result?.improvement_suggestions || '') : (isBatchResultMode ? (batchResult?.overall_comment || aiResult?.grading_result?.improvement_suggestions || '') : '')}>
+                            <TextArea rows={4} placeholder="输入总体评语" />
+                          </Form.Item>
+                        </Form>
+                      </Card>
 
-          {aiResult && (
-            <Card title="AI批改结果">
-              <Collapse defaultActiveKey={['0']}>
-                {(gradingRules.length > 0
-                  ? sortGradingRulesByPriority(gradingRules)
-                  : Object.keys(aiResult.ai_analysis?.sections || {}).map((st) => ({
-                      id: st,
-                      section_type: st,
-                      max_score: 10,
-                    }))
-                ).map((rule) => {
-                  const sectionType = rule.section_type
-                  const rawSection = aiResult.ai_analysis?.sections?.[sectionType]
-                  const section = rawSection || placeholderAiSectionForRule(rule.max_score)
-                  const sectionName = ruleDisplayLabel(rule, sectionType)
-                  const maxScore = rule.max_score || section.max_score || 10
-                  const gradingFailed = !!section.grading_failed
-                  const dsRow = aiResult?.grading_result?.detailed_scores?.[sectionType]
-                  const deduction =
-                    dsRow != null && dsRow.deduction != null
-                      ? Number(dsRow.deduction)
-                      : Math.min(Number(section.score_deduction) || 0, maxScore)
-                  const unmatchedSection = !!section.unmatched_section
-                  const aiPanelSectionScore = computeAiPanelSectionScore(
-                    maxScore,
-                    gradingFailed,
-                    dsRow,
-                    deduction
-                  )
-                  return (
-                    <Panel
-                      header={
-                        <AISectionPanelHeader
-                          sectionName={sectionName}
-                          maxScore={maxScore}
-                          gradingFailed={gradingFailed}
-                          unmatchedSection={unmatchedSection}
-                          aiScore={aiPanelSectionScore}
-                        />
-                      }
-                      key={rule.id ?? sectionType}
-                    >
-                      {unmatchedSection && (
-                        <Alert
-                          type="info"
-                          showIcon
-                          message="该评分规则在文档中未匹配到对应章节，AI 未批改正文；当前按该节满分扣减展示，请人工核对。"
-                          style={{ marginBottom: 12 }}
-                        />
-                      )}
-                      {gradingFailed && (
-                        <Alert
-                          type="warning"
-                          showIcon
-                          message="该章节 AI 评分未通过校验，已按满分暂计，请人工复核。"
-                          style={{ marginBottom: 12 }}
-                        />
-                      )}
-                      <div style={{ marginBottom: 12 }}>
-                        <div style={{ marginBottom: 8 }}>
-                          <strong style={{ color: '#ff4d4f' }}>扣分原因：</strong>
-                          <div style={{ marginTop: 4, padding: 8, backgroundColor: '#fff2f0', borderRadius: 4 }}>
-                            {section.reason || '无'}
-                          </div>
-                        </div>
-                        <div>
-                          <strong style={{ color: '#1890ff' }}>改进建议：</strong>
-                          <div style={{ marginTop: 4, padding: 8, backgroundColor: '#e6f7ff', borderRadius: 4 }}>
-                            {section.suggestion || '无'}
-                          </div>
-                        </div>
-                        {Array.isArray(section.details) && section.details.length > 0 && (
-                          <div style={{ marginTop: 8 }}>
-                            <strong>分项扣分：</strong>
-                            <ul style={{ marginTop: 4, paddingLeft: 20 }}>
-                              {section.details.map((d, idx) => (
-                                <li key={idx} style={{ fontSize: '12px', color: '#666' }}>
-                                  {typeof d === 'object' && d !== null
-                                    ? [d.item, d.deduction != null ? `扣${d.deduction}分` : '', d.reason].filter(Boolean).join(' — ')
-                                    : String(d)}
-                                </li>
-                              ))}
-                            </ul>
-                          </div>
-                        )}
-                        {section.examples && section.examples.length > 0 && (
-                          <div style={{ marginTop: 8 }}>
-                            <strong>示例：</strong>
-                            <ul style={{ marginTop: 4, paddingLeft: 20 }}>
-                              {section.examples.map((example, idx) => (
-                                <li key={idx} style={{ fontSize: '12px', color: '#666' }}>{example}</li>
-                              ))}
-                            </ul>
-                          </div>
-                        )}
-                      </div>
-                    </Panel>
-                  )
-                })}
-              </Collapse>
-            </Card>
-          )}
-
-          {sections.length > 0 && (
-            <Card
-              title={
-                <Space>
-                  <FileTextOutlined />
-                  <span>文档章节内容（大模型智能匹配）</span>
-                  <Tag color="blue">{sections.length} 条标准章节</Tag>
-                </Space>
-              }
-            >
-              <Collapse
-                defaultActiveKey={['0']}
-                items={sections.map((section, index) => ({
-                  key: index.toString(),
-                  label: (
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
-                      <span style={{ fontWeight: 'bold' }}>{section.name || section.key}</span>
-                      <Tag color="blue">{section.content_length || 0} 字</Tag>
+                      <Card title="学生信息" size="small" extra={
+                        <Button type="link" icon={<EditOutlined />} size="small" onClick={handleEditMetadata}>
+                          编辑元数据
+                        </Button>
+                      }>
+                        <Descriptions column={1} size="small">
+                          <Descriptions.Item label="姓名">
+                            {isBatchResultMode ? (batchResult?.student_name || '-') : (document?.student_name || document?.author || '-')}
+                          </Descriptions.Item>
+                          <Descriptions.Item label="学号">
+                            {isBatchResultMode ? (batchResult?.student_id || '-') : (document?.student_id || '-')}
+                          </Descriptions.Item>
+                          <Descriptions.Item label="课程名称">
+                            {isBatchResultMode ? (batchResult?.course_name || '-') : (document?.course_name || '-')}
+                          </Descriptions.Item>
+                          {isBatchResultMode && batchResult?.filename && (
+                            <Descriptions.Item label="文件名">{batchResult.filename}</Descriptions.Item>
+                          )}
+                          {isDocumentMode && document?.filename && (
+                            <Descriptions.Item label="文件名">{document.filename}</Descriptions.Item>
+                          )}
+                          {isDocumentMode && (
+                            <>
+                              <Descriptions.Item label="文档标题">{document?.title || document?.filename || '-'}</Descriptions.Item>
+                              <Descriptions.Item label="页数">{document?.page_count || '-'}</Descriptions.Item>
+                              <Descriptions.Item label="字数">{document?.word_count ? document.word_count.toLocaleString() : '-'}</Descriptions.Item>
+                            </>
+                          )}
+                          {metadata?.document_title && (
+                            <Descriptions.Item label="文档标题">{metadata.document_title}</Descriptions.Item>
+                          )}
+                        </Descriptions>
+                      </Card>
                     </div>
                   ),
+                },
+                {
+                  key: 'ai',
+                  label: 'AI 结果',
+                  disabled: !aiResult,
                   children: (
-                    <div style={{
-                      padding: '12px',
-                      backgroundColor: '#fafafa',
-                      borderRadius: '4px',
-                      maxHeight: '420px',
-                      overflowY: 'auto',
-                      whiteSpace: 'pre-wrap',
-                      wordBreak: 'break-word',
-                      lineHeight: '1.8'
-                    }}>
-                      {section.content || section.preview || '暂无内容'}
+                    <div style={{ padding: '0 4px 16px', overflowY: 'auto', maxHeight: `calc(${workspaceStemHeight} - 124px)` }}>
+                      {gradingStatus === 'grading' && !aiResult && (
+                        <Card size="small" style={{ marginBottom: 16 }}>
+                          <Alert
+                            message="正在自动批改中..."
+                            description="AI正在分析文档内容，请稍候。批改完成后会自动更新结果。"
+                            type="info"
+                            icon={<ReloadOutlined spin />}
+                            showIcon
+                          />
+                        </Card>
+                      )}
+                      {aiResult && (
+                        <Collapse defaultActiveKey={['0']} size="small">
+                          {(gradingRules.length > 0
+                            ? sortGradingRulesByPriority(gradingRules)
+                            : Object.keys(aiResult.ai_analysis?.sections || {}).map((st) => ({
+                                id: st, section_type: st, max_score: 10,
+                              }))
+                          ).map((rule) => {
+                            const sectionType = rule.section_type
+                            const rawSection = aiResult.ai_analysis?.sections?.[sectionType]
+                            const section = rawSection || placeholderAiSectionForRule(rule.max_score)
+                            const sectionName = ruleDisplayLabel(rule, sectionType)
+                            const maxScore = rule.max_score || section.max_score || 10
+                            const gradingFailed = !!section.grading_failed
+                            const dsRow = aiResult?.grading_result?.detailed_scores?.[sectionType]
+                            const deduction = dsRow != null && dsRow.deduction != null
+                              ? Number(dsRow.deduction)
+                              : Math.min(Number(section.score_deduction) || 0, maxScore)
+                            const unmatchedSection = !!section.unmatched_section
+                            const aiPanelSectionScore = computeAiPanelSectionScore(maxScore, gradingFailed, dsRow, deduction)
+                            return (
+                              <Panel
+                                header={
+                                  <AISectionPanelHeader
+                                    sectionName={sectionName}
+                                    maxScore={maxScore}
+                                    gradingFailed={gradingFailed}
+                                    unmatchedSection={unmatchedSection}
+                                    aiScore={aiPanelSectionScore}
+                                  />
+                                }
+                                key={rule.id ?? sectionType}
+                              >
+                                {unmatchedSection && (
+                                  <Alert type="info" showIcon message="该评分规则在文档中未匹配到对应章节，AI 未批改正文；当前按该节满分扣减展示，请人工核对。" style={{ marginBottom: 12 }} />
+                                )}
+                                {gradingFailed && (
+                                  <Alert type="warning" showIcon message="该章节 AI 评分未通过校验，已按满分暂计，请人工复核。" style={{ marginBottom: 12 }} />
+                                )}
+                                <div style={{ marginBottom: 12 }}>
+                                  <div style={{ marginBottom: 8 }}>
+                                    <strong style={{ color: 'var(--color-error)' }}>扣分原因：</strong>
+                                    <div style={{ marginTop: 4, padding: 8, background: 'var(--color-deduction)', borderRadius: 6 }}>
+                                      {section.reason || '无'}
+                                    </div>
+                                  </div>
+                                  <div>
+                                    <strong style={{ color: 'var(--color-primary)' }}>改进建议：</strong>
+                                    <div style={{ marginTop: 4, padding: 8, background: 'var(--color-suggestion)', borderRadius: 6 }}>
+                                      {section.suggestion || '无'}
+                                    </div>
+                                  </div>
+                                  {Array.isArray(section.details) && section.details.length > 0 && (
+                                    <div style={{ marginTop: 8 }}>
+                                      <strong>分项扣分：</strong>
+                                      <ul style={{ marginTop: 4, paddingLeft: 20 }}>
+                                        {section.details.map((d, idx) => (
+                                          <li key={idx} style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>
+                                            {typeof d === 'object' && d !== null
+                                              ? [d.item, d.deduction != null ? `扣${d.deduction}分` : '', d.reason].filter(Boolean).join(' — ')
+                                              : String(d)}
+                                          </li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  )}
+                                  {section.examples && section.examples.length > 0 && (
+                                    <div style={{ marginTop: 8 }}>
+                                      <strong>示例：</strong>
+                                      <ul style={{ marginTop: 4, paddingLeft: 20 }}>
+                                        {section.examples.map((example, idx) => (
+                                          <li key={idx} style={{ fontSize: 12, color: 'var(--color-text-secondary)' }}>{example}</li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  )}
+                                </div>
+                              </Panel>
+                            )
+                          })}
+                        </Collapse>
+                      )}
                     </div>
-                  )
-                }))}
-              />
-            </Card>
-          )}
+                  ),
+                },
+                {
+                  key: 'sections',
+                  label: `章节 (${sections.length})`,
+                  disabled: sections.length === 0,
+                  children: (
+                    <div style={{ padding: '0 4px 16px', overflowY: 'auto', maxHeight: `calc(${workspaceStemHeight} - 124px)` }}>
+                      {sections.length > 0 ? (
+                        <Collapse
+                          defaultActiveKey={['0']}
+                          size="small"
+                          items={sections.map((section, index) => ({
+                            key: index.toString(),
+                            label: (
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
+                                <span style={{ fontWeight: 'bold' }}>{section.name || section.key}</span>
+                                <Tag color="blue">{section.content_length || 0} 字</Tag>
+                              </div>
+                            ),
+                            children: (
+                              <div style={{
+                                padding: 12,
+                                background: 'var(--color-bg-container)',
+                                borderRadius: 6,
+                                maxHeight: 420,
+                                overflowY: 'auto',
+                                whiteSpace: 'pre-wrap',
+                                wordBreak: 'break-word',
+                                lineHeight: 1.8,
+                              }}>
+                                {section.content || section.preview || '暂无内容'}
+                              </div>
+                            ),
+                          }))}
+                        />
+                      ) : (
+                        <div style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-tertiary)' }}>
+                          暂无文档章节内容
+                        </div>
+                      )}
+                    </div>
+                  ),
+                },
+              ]}
+            />
           </div>
         </Col>
       </Row>
@@ -1279,8 +1213,8 @@ const GradingWorkspace = () => {
           style={{
             background: '#fff',
             padding: '12px 16px',
-            borderTop: '1px solid #f0f0f0',
-            boxShadow: '0 -4px 12px rgba(0, 0, 0, 0.06)',
+            borderTop: '1px solid #F1F5F9',
+            boxShadow: '0 -4px 12px rgba(0,0,0,0.06)',
             display: 'flex',
             justifyContent: 'center',
           }}

@@ -18,9 +18,13 @@ def get_plagiarism_logger(name: str = "plagiarism"):
 
 def log_layer_time(logger: Any, layer: str, elapsed_ms: float, extra: Optional[dict] = None):
     if _STRUCTLOG_AVAILABLE:
-        structlog.bind(layer=layer, elapsed_ms=elapsed_ms, **(extra or {})).info("layer_finished")
-    else:
-        logger.info(f"plagiarism layer={layer} elapsed_ms={elapsed_ms} extra={extra}")
+        try:
+            bound = logger.bind(layer=layer, elapsed_ms=elapsed_ms, **(extra or {}))
+            bound.info("layer_finished")
+            return
+        except Exception:
+            pass
+    logger.info(f"plagiarism layer={layer} elapsed_ms={elapsed_ms} extra={extra}")
 
 
 class layer_timer:

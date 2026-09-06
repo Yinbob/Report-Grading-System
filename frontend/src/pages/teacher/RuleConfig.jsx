@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react'
 import { Table, Button, Modal, Form, Input, InputNumber, Switch, message, Space, Upload, Card, Descriptions, Tag, Select, Alert, Popconfirm, Tooltip } from 'antd'
 import { PlusOutlined, ExperimentOutlined, UploadOutlined, FileTextOutlined, DeleteOutlined, EditOutlined, ArrowUpOutlined, ArrowDownOutlined } from '@ant-design/icons'
 import api, { getErrorMessage } from '../../services/api'
+import PageHeader from '../../components/PageHeader'
 
 const RuleConfig = () => {
   const [rules, setRules] = useState([])
@@ -273,24 +274,16 @@ const RuleConfig = () => {
 
   return (
     <div>
-      <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <h2>评分规则配置</h2>
-        <Space>
-          <Button
-            icon={<FileTextOutlined />}
-            onClick={() => setExtractModalVisible(true)}
-          >
-            从文件提取规则
-          </Button>
-          <Button
-            type="primary"
-            icon={<PlusOutlined />}
-            onClick={() => setModalVisible(true)}
-          >
-            创建规则
-          </Button>
-        </Space>
-      </div>
+      <PageHeader
+        title="评分规则配置"
+        subtitle="创建和编辑自动批改评分规则，支持从文件提取"
+        extra={
+          <Space>
+            <Button icon={<FileTextOutlined />} onClick={() => setExtractModalVisible(true)}>从文件提取规则</Button>
+            <Button type="primary" icon={<PlusOutlined />} onClick={() => setModalVisible(true)}>新建规则</Button>
+          </Space>
+        }
+      />
 
       <Table
         columns={columns}

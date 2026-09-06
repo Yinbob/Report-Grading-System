@@ -656,7 +656,13 @@ class LLMClient:
     def _grading_temperature(self) -> float:
         return float(getattr(settings, "LLM_GRADING_TEMPERATURE", 0.0))
 
-    def _merge_grade_section_votes(self, runs: List[Dict], max_score: float) -> Dict:
+    def _merge_grade_section_votes(
+        self,
+        runs: List[Dict],
+        max_score: float,
+        agg_mode: str = "auto",
+        use_first_text: bool = True,
+    ) -> Dict:
         if not runs:
             return {}
         mx = float(max_score)
@@ -683,7 +689,13 @@ class LLMClient:
             return out
 
         deductions = [t[0] for t in usable]
-        if len(deductions) >= 3:
+        if agg_mode == "mean":
+            agg = float(statistics.mean(deductions))
+            agg_mode = "mean"
+        elif agg_mode == "median":
+            agg = float(statistics.median(deductions))
+            agg_mode = "median"
+        elif len(deductions) >= 3:
             agg = float(statistics.median(deductions))
             agg_mode = "median"
         else:
@@ -691,7 +703,11 @@ class LLMClient:
             agg_mode = "mean"
         agg = max(0.0, min(agg, mx))
 
-        best = min(usable, key=lambda t: abs(t[0] - agg))[1]
+        # 同模型重复调用：文字采用第一次调用的输出（保持连贯稳定）
+        if use_first_text:
+            best = usable[0][1]
+        else:
+            best = min(usable, key=lambda t: abs(t[0] - agg))[1]
         out = dict(best)
         out["score_deduction"] = agg
         out["grading_vote_aggregation"] = agg_mode
@@ -701,23 +717,129 @@ class LLMClient:
         out["grading_rounds"] = len(runs)
         return out
 
+    def _merge_multi_model_votes(
+        self,
+        runs: List[Dict],
+        max_score: float,
+        all_clients: list,
+        model_weights: dict,
+    ) -> Dict:
+        """多模型投票聚合：加权平均分数，文字取权重最高模型的输出。"""
+        if not runs:
+            return {}
+        mx = float(max_score)
+
+        usable: List[Tuple[float, Dict, Any]] = []
+        for i, r in enumerate(runs):
+            if not isinstance(r, dict) or r.get("grading_failed"):
+                continue
+            try:
+                d = float(r.get("score_deduction", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            config_id = all_clients[i][0] if i < len(all_clients) else None
+            usable.append((d, r, config_id))
+
+        out = dict(runs[0]) if runs else {}
+        out["grading_vote_aggregation"] = "weighted_mean"
+        out["grading_vote_count"] = len(runs)
+        out["grading_vote_usable_count"] = len(usable)
+        out["grading_rounds"] = len(runs)
+
+        if not usable:
+            return out
+
+        def _weight_for(config_id: Any) -> float:
+            key = str(config_id) if config_id else "primary"
+            try:
+                w = float(model_weights.get(key, 1.0) or 1.0)
+            except (TypeError, ValueError):
+                w = 1.0
+            return max(0.1, min(3.0, w))
+
+        total_weight = 0.0
+        weighted_sum = 0.0
+        for deduction, _, config_id in usable:
+            w = _weight_for(config_id)
+            weighted_sum += deduction * w
+            total_weight += w
+
+        final_deduction = weighted_sum / total_weight if total_weight > 0 else (
+            sum(x[0] for x in usable) / len(usable)
+        )
+        final_deduction = max(0.0, min(final_deduction, mx))
+
+        # 文字：取权重最高的模型的输出；同权取第一次出现的
+        best_weight = -1.0
+        best_run = usable[0][1]
+        for _, run, config_id in usable:
+            w = _weight_for(config_id)
+            if w > best_weight:
+                best_weight = w
+                best_run = run
+
+        out = dict(best_run)
+        out["score_deduction"] = final_deduction
+        out["grading_vote_aggregation"] = "weighted_mean"
+        out["grading_vote_count"] = len(runs)
+        out["grading_vote_usable_count"] = len(usable)
+        out["grading_vote_model_count"] = len({cid for _, _, cid in usable})
+        out["grading_rounds"] = len(runs)
+        return out
+
     async def grade_section(
         self,
         prompt_template: str,
         section_content: str,
+        vote_enabled: Optional[bool] = None,
+        vote_count: Optional[int] = None,
+        extra_clients: Optional[list] = None,
+        model_weights: Optional[dict] = None,
         **kwargs
     ) -> Dict:
         temp = self._grading_temperature()
-        n_vote = max(1, min(5, int(getattr(settings, "GRADE_SECTION_VOTE_ATTEMPTS", 1) or 1)))
-        if n_vote > 1:
+        max_score = float(kwargs.get("max_score", 10.0) or 10.0)
+
+        # 未显式指定时，回退到 settings.GRADE_SECTION_VOTE_ATTEMPTS（向后兼容旧配置）
+        explicit_vote = vote_enabled is not None
+        if vote_enabled is None:
+            cfg_attempts = int(getattr(settings, "GRADE_SECTION_VOTE_ATTEMPTS", 1) or 1)
+            vote_enabled = cfg_attempts > 1
+            if vote_count is None:
+                vote_count = cfg_attempts
+
+        if not vote_enabled:
+            return await self._grade_section_once(prompt_template, section_content, temperature=temp, **kwargs)
+
+        if extra_clients:
+            # 不同模型模式：每个模型各调用 1 次
+            all_clients = [(None, self)] + list(extra_clients)
+            coros = [
+                client._grade_section_once(prompt_template, section_content, temperature=temp, **kwargs)
+                for _, client in all_clients
+            ]
+            runs = await asyncio.gather(*coros)
+            return self._merge_multi_model_votes(
+                list(runs), max_score,
+                all_clients=all_clients,
+                model_weights=model_weights or {},
+            )
+        else:
+            # 同一模型模式：调用 N 次取均值
+            n_vote = max(2, min(5, int(vote_count) if vote_count else 2))
             coros = [
                 self._grade_section_once(prompt_template, section_content, temperature=temp, **kwargs)
                 for _ in range(n_vote)
             ]
             runs = await asyncio.gather(*coros)
-            max_score = float(kwargs.get("max_score", 10.0) or 10.0)
-            return self._merge_grade_section_votes(list(runs), max_score)
-        return await self._grade_section_once(prompt_template, section_content, temperature=temp, **kwargs)
+            # 前端显式开启投票时按均值聚合；旧配置（settings 触发）沿用原来的 auto（≥3 取中位数）
+            if explicit_vote:
+                return self._merge_grade_section_votes(
+                    list(runs), max_score, agg_mode="mean", use_first_text=True,
+                )
+            return self._merge_grade_section_votes(
+                list(runs), max_score, agg_mode="auto", use_first_text=False,
+            )
 
     async def _grade_section_with_tool_loop(
         self,

@@ -20,7 +20,6 @@ python -m app.utils.init_db
 ```bash
 # Windows
 cd backend
-python init_db.py
 
 # Linux/Mac
 cd backend && python init_db.py
@@ -53,4 +52,10 @@ uvicorn app.main:app --reload --port 8000
 - **管理员**: username=`admin`, password=`admin123`
 - **教师**: username=`teacher`, password=`teacher123`
 - **学生**: username=`student`, password=`student123`
+
+运行方法：
+cd backend
+python init_db.py
+source venv/bin/activate
+python3 run.py
 

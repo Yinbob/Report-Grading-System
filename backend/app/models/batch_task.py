@@ -30,6 +30,7 @@ class BatchGradingTask(Base):
     submission_ids_json = Column(Text)  # JSON array of submission IDs
     failed_submission_ids_json = Column(Text)  # JSON array of failed submission IDs
     error_message = Column(Text)  # 错误信息
+    vote_config_json = Column(Text, nullable=True)  # JSON: {"enabled": true, "mode": "same_model", "count": 3, "weights": {...}}
     created_at = Column(DateTime(timezone=True), default=utc_now)
     updated_at = Column(DateTime(timezone=True), onupdate=utc_now)
     completed_at = Column(DateTime(timezone=True))  # 完成时间

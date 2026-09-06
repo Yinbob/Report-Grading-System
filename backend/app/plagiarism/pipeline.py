@@ -574,6 +574,7 @@ def run_pipeline(
     pairwise_query_side_key: Optional[str] = None,
     pairwise_prebuilt_by_paper: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     pairwise_peer_simhashes: Optional[Dict[str, int]] = None,
+    use_dual_embedding: Optional[bool] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, bool]]:
     """
     comparison_docs: list of { "doc_id": str, "filename": str, "text": str }
@@ -768,13 +769,15 @@ def run_pipeline(
     eff_use_vector = settings.PLAGIARISM_USE_VECTOR if use_vector is None else bool(use_vector)
     eff_use_reranker = settings.PLAGIARISM_USE_RERANKER if use_reranker is None else bool(use_reranker)
     eff_use_llm = settings.PLAGIARISM_USE_LLM_JUDGE if use_llm_judge is None else bool(use_llm_judge)
+    eff_use_dual = getattr(settings, "PLAGIARISM_USE_DUAL_EMBEDDING", False) if use_dual_embedding is None else bool(use_dual_embedding)
     try:
         logger.info(
-            "pipeline toggles: vector=%s, reranker=%s, llm_judge=%s, pairwise_in_memory=%s",
+            "pipeline toggles: vector=%s, reranker=%s, llm_judge=%s, pairwise_in_memory=%s, dual=%s",
             eff_use_vector,
             eff_use_reranker,
             eff_use_llm,
             pairwise_in_memory,
+            eff_use_dual,
         )
     except Exception:
         pass
@@ -796,8 +799,19 @@ def run_pipeline(
         from app.plagiarism.embedding import EmbeddingService
         from app.plagiarism.vector_index import VectorIndex
         from app.plagiarism.reranker import RerankerService
-        emb = EmbeddingService()
-        vi = VectorIndex()
+
+        if eff_use_dual:
+            from app.plagiarism.embedding.service import DualEmbeddingService
+            from app.plagiarism.vector_index.index import DualVectorIndex
+            from app.plagiarism.fusion import DualModelVoter
+            emb = DualEmbeddingService()
+            vi = DualVectorIndex()
+            voter = DualModelVoter()
+        else:
+            emb = EmbeddingService()
+            vi = VectorIndex()
+            voter = None
+
         reranker = RerankerService()
     except Exception as e:
         logger.warning("pipeline layers init failed, fallback to similarity: %s", str(e))
@@ -852,14 +866,40 @@ def run_pipeline(
     else:
         try:
             filter_ids = candidate_ids if (candidate_ids and len(candidate_ids) > 0) else None
-            # 使用多块查询合并检索，覆盖长文信息缺失
             query_chunks = _split_text(query_text, max_chars=vector_chunk_max_chars)
-            vector_results = vi.search_multi_texts(
-                query_chunks,
-                top_k=settings.PLAGIARISM_VECTOR_TOP_K,
-                filter_ids=filter_ids
-            )
-            used_layers["vector"] = True
+
+            if eff_use_dual and voter is not None:
+                results_1, results_2 = vi.search_both(
+                    query_chunks,
+                    top_k=settings.PLAGIARISM_VECTOR_TOP_K,
+                    filter_ids=filter_ids,
+                )
+                vote_results = voter.merge_candidates(results_1, results_2)
+                for pid, vote in vote_results.items():
+                    by_paper[pid] = [
+                        {"text": seg["text"], "score": seg["score"]}
+                        for seg in vote.segments
+                    ]
+                used_layers["vector"] = True
+                used_layers["dual_embedding"] = True
+                logger.info(
+                    "dual embedding search: model_1_results=%d, model_2_results=%d, merged=%d",
+                    len(results_1), len(results_2), len(vote_results),
+                )
+            else:
+                vector_results = vi.search_multi_texts(
+                    query_chunks,
+                    top_k=settings.PLAGIARISM_VECTOR_TOP_K,
+                    filter_ids=filter_ids,
+                )
+                used_layers["vector"] = True
+
+                for r in vector_results:
+                    pid = r.paper_id
+                    if pid not in by_paper:
+                        by_paper[pid] = []
+                    by_paper[pid].append({"text": r.text, "score": r.score})
+
             if layer_seconds is not None:
                 layer_seconds["vector_init_and_search"] = round(time.perf_counter() - t_vec_start, 3)
         except (VectorIndexError, Exception) as e:
@@ -869,12 +909,6 @@ def run_pipeline(
                 layer_seconds["vector_init_and_search"] = round(time.perf_counter() - t_vec_start, 3)
                 layer_seconds["reranker_llm_postprocess"] = 0.0
             return _run_similarity_fallback(query_text, candidate_docs, similarity_service), used_layers
-
-        for r in vector_results:
-            pid = r.paper_id
-            if pid not in by_paper:
-                by_paper[pid] = []
-            by_paper[pid].append({"text": r.text, "score": r.score})
 
     t_rr0 = time.perf_counter()
     doc_id_to_doc = {str(d.get("doc_id")): d for d in candidate_docs}
@@ -1430,6 +1464,7 @@ def run_pipeline_with_meta(
     pairwise_query_side_key: Optional[str] = None,
     pairwise_prebuilt_by_paper: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     pairwise_peer_simhashes: Optional[Dict[str, int]] = None,
+    use_dual_embedding: Optional[bool] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     与 run_pipeline 相同，但额外返回 pipeline_meta；used_layers 取自 run_pipeline / 批量分支的返回值。
@@ -1448,9 +1483,11 @@ def run_pipeline_with_meta(
     eff_use_vector = settings.PLAGIARISM_USE_VECTOR if use_vector is None else bool(use_vector)
     eff_use_reranker = settings.PLAGIARISM_USE_RERANKER if use_reranker is None else bool(use_reranker)
     eff_use_llm = settings.PLAGIARISM_USE_LLM_JUDGE if use_llm_judge is None else bool(use_llm_judge)
+    eff_use_dual = getattr(settings, "PLAGIARISM_USE_DUAL_EMBEDDING", False) if use_dual_embedding is None else bool(use_dual_embedding)
 
     meta: Dict[str, Any] = {
-        "toggles": {"vector": eff_use_vector, "reranker": eff_use_reranker, "llm_judge": eff_use_llm},
+        "toggles": {"vector": eff_use_vector, "reranker": eff_use_reranker, "llm_judge": eff_use_llm, "dual_embedding": eff_use_dual},
+        "used_layers": {},
         "used_layers": {},
         "fallback": False,
         "fallback_reason": None,
@@ -1517,6 +1554,7 @@ def run_pipeline_with_meta(
         pairwise_query_side_key=pairwise_query_side_key,
         pairwise_prebuilt_by_paper=pairwise_prebuilt_by_paper,
         pairwise_peer_simhashes=pairwise_peer_simhashes,
+        use_dual_embedding=eff_use_dual,
     )
     meta["used_layers"] = used_layers
     meta["fallback"] = bool(used_layers.get("fallback_similarity"))

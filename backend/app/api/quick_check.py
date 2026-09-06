@@ -678,6 +678,7 @@ def _execute_similarity_background(
     use_vector: Optional[bool],
     use_reranker: Optional[bool],
     use_llm_judge: Optional[bool],
+    use_dual_embedding: Optional[bool] = None,
 ) -> None:
     """
     mixed 模式的异步后台任务（粗粒度进度更新，进度来自主流程阶段，不依赖 pipeline 内部回调）。
@@ -826,6 +827,7 @@ def _execute_similarity_background(
                 use_vector=use_vector,
                 use_reranker=use_reranker,
                 use_llm_judge=use_llm_judge,
+                use_dual_embedding=use_dual_embedding,
             )
         finally:
             db_hist.close()
@@ -887,6 +889,7 @@ async def quick_check_similarity(
     use_vector: Optional[bool] = Form(None),
     use_reranker: Optional[bool] = Form(None),
     use_llm_judge: Optional[bool] = Form(None),
+    use_dual_embedding: Optional[bool] = Form(None),
     db: Session = Depends(get_db)
 ):
     """快速查重：与历史文档库对比，max_docs 为 None 时与全部历史文档对比"""
@@ -927,10 +930,11 @@ async def quick_check_similarity(
         }
     try:
         logger.info(
-            "查重开关(单文件): use_vector=%s, use_reranker=%s, use_llm_judge=%s",
+            "查重开关(单文件): use_vector=%s, use_reranker=%s, use_llm_judge=%s, use_dual_embedding=%s",
             use_vector,
             use_reranker,
             use_llm_judge,
+            use_dual_embedding,
         )
     except Exception:
         pass
@@ -958,6 +962,7 @@ async def quick_check_similarity(
             use_vector=use_vector,
             use_reranker=use_reranker,
             use_llm_judge=use_llm_judge,
+            use_dual_embedding=use_dual_embedding,
         )
 
     results, pipeline_meta = await loop.run_in_executor(executor, _run_pipeline)
@@ -1038,6 +1043,7 @@ async def quick_check_similarity_async(
     use_vector: Optional[bool] = Form(None),
     use_reranker: Optional[bool] = Form(None),
     use_llm_judge: Optional[bool] = Form(None),
+    use_dual_embedding: Optional[bool] = Form(None),
     db: Session = Depends(get_db),
 ):
     """
@@ -1092,6 +1098,7 @@ async def quick_check_similarity_async(
         use_vector,
         use_reranker,
         use_llm_judge,
+        use_dual_embedding,
     )
 
     return {

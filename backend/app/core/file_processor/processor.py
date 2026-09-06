@@ -160,7 +160,8 @@ class FileProcessor:
             output_dir = temp_path / "converted"
             output_dir.mkdir()
 
-            # 构建转换命令
+            # 尝试 LibreOffice (soffice) 转换；失败时回退到 macOS 自带的 textutil
+            expected_output = output_dir / f"{input_file.stem}.docx"
             cmd = [
                 'soffice',
                 '--headless',
@@ -169,10 +170,8 @@ class FileProcessor:
                 str(input_file)
             ]
 
-            try:
+            def _soffice_convert() -> bytes:
                 print(f"DOC转换: 执行命令: {' '.join(cmd)}")
-
-                # 执行转换，设置3分钟超时时间
                 result = subprocess.run(
                     cmd,
                     capture_output=True,
@@ -181,8 +180,6 @@ class FileProcessor:
                     errors='ignore',
                     timeout=180  # 3分钟超时
                 )
-
-                # 检查命令执行结果
                 if result.returncode != 0:
                     error_msg = result.stderr or result.stdout or "未知错误"
                     print(f"DOC转换失败: LibreOffice 返回码 {result.returncode}")
@@ -191,37 +188,54 @@ class FileProcessor:
                     if result.stderr:
                         print(f"DOC转换错误: {result.stderr[:300]}...")
                     raise ValueError(f"LibreOffice 转换失败: {error_msg}")
+                return expected_output.read_bytes()
 
-                # 检查输出文件
-                expected_output = output_dir / f"{input_file.stem}.docx"
-                if not expected_output.exists():
-                    print(f"DOC转换: 未找到输出文件 {expected_output}")
-                    # 列出输出目录内容进行调试
-                    print(f"DOC转换: 输出目录内容: {list(output_dir.glob('*'))}")
-                    raise ValueError("转换完成但未找到输出文件")
+            def _textutil_convert() -> bytes:
+                print(f"DOC转换: 使用 macOS textutil 转换")
+                result = subprocess.run(
+                    ['textutil', '-convert', 'docx', '-output', str(expected_output), str(input_file)],
+                    capture_output=True,
+                    text=True,
+                    encoding='utf-8',
+                    errors='ignore',
+                    timeout=180  # 3分钟超时
+                )
+                if result.returncode != 0:
+                    error_msg = result.stderr or result.stdout or "未知错误"
+                    raise ValueError(f"textutil 转换失败: {error_msg}")
+                return expected_output.read_bytes()
 
-                # 读取转换后的文件
-                docx_content = expected_output.read_bytes()
-                output_size_mb = len(docx_content) / 1024 / 1024
-
-                if len(docx_content) == 0:
-                    raise ValueError("转换后的文件为空")
-
-                # 转换成功，显示统计信息
-                ratio = output_size_mb / input_size_mb if input_size_mb > 0 else 0
-                print(f"DOC转换成功: 输出文件 {expected_output.name}, 大小: {output_size_mb:.2f} MB, 变化: {ratio:.1%}")
-
-                return docx_content
-
+            try:
+                try:
+                    docx_content = _soffice_convert()
+                except Exception:
+                    # soffice 不可用或转换失败时回退到 textutil（macOS 内置）
+                    print(f"DOC转换: soffice 不可用或失败，回退到 textutil")
+                    docx_content = _textutil_convert()
             except subprocess.TimeoutExpired:
                 print(f"DOC转换超时: 文件 {safe_filename} 超过3分钟")
                 raise ValueError("文档转换超时（超过3分钟），文件可能过大或过于复杂，请尝试简化文档或分批处理")
             except FileNotFoundError:
-                print("DOC转换错误: 未找到 LibreOffice (soffice)")
-                raise ValueError("未找到 LibreOffice (soffice)，请安装 LibreOffice 或确保它在系统 PATH 中。或者将 DOC 文件转换为 DOCX 格式后再上传。")
-            except Exception as e:
-                print(f"DOC转换异常: {str(e)}")
-                raise ValueError(f"文档转换失败: {str(e)}")
+                print("DOC转换错误: 未找到 LibreOffice (soffice) 或 textutil")
+                raise ValueError("未找到可用的 .doc 转换工具（LibreOffice 或 textutil），无法转换 .doc 文件。请安装 LibreOffice，或将 DOC 文件转换为 DOCX 格式后再上传。")
+
+            # 检查输出文件
+            if not expected_output.exists():
+                print(f"DOC转换: 未找到输出文件 {expected_output}")
+                print(f"DOC转换: 输出目录内容: {list(output_dir.glob('*'))}")
+                raise ValueError("转换完成但未找到输出文件")
+
+            # 读取转换后的文件
+            output_size_mb = len(docx_content) / 1024 / 1024
+
+            if len(docx_content) == 0:
+                raise ValueError("转换后的文件为空")
+
+            # 转换成功，显示统计信息
+            ratio = output_size_mb / input_size_mb if input_size_mb > 0 else 0
+            print(f"DOC转换成功: 输出文件 {expected_output.name}, 大小: {output_size_mb:.2f} MB, 变化: {ratio:.1%}")
+
+            return docx_content
 
     def read_docx(self, file_path: str) -> Document:
         """Read a DOCX file"""

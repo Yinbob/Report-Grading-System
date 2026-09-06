@@ -1,10 +1,13 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useMemo } from 'react'
 import { Card, Row, Col, Button, Table, message, Space } from 'antd'
 import { DownloadOutlined } from '@ant-design/icons'
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts'
 import api, { getErrorMessage } from '../../services/api'
-import dayjs from 'dayjs'
+import { downloadBlob } from '../../utils/blobDownload'
 import { formatApiDateTimeChina } from '../../utils/formatApiDateTime'
+import PageHeader from '../../components/PageHeader'
+import EmptyState from '../../components/EmptyState'
+import { AnalyticsSkeleton } from '../../components/PageSkeleton'
 
 const Analytics = () => {
   const [summary, setSummary] = useState(null)
@@ -148,77 +151,69 @@ const Analytics = () => {
     }
   }
 
-  const distributionData = distribution ? Object.entries(distribution).map(([range, count]) => ({
-    range,
-    count
-  })) : []
+  const distributionData = distribution ? Object.entries(distribution).map(([range, count]) => ({ range, count })) : []
 
   const gradeTableColumns = gradeTable.length > 0 ? Object.keys(gradeTable[0]).map(key => ({
     title: key,
     dataIndex: key,
     key: key,
     sorter: (a, b) => {
-      const aVal = a[key]
-      const bVal = b[key]
-      if (!isNaN(aVal) && !isNaN(bVal)) {
-        return Number(aVal) - Number(bVal)
-      }
+      const aVal = a[key], bVal = b[key]
+      if (!isNaN(aVal) && !isNaN(bVal)) return Number(aVal) - Number(bVal)
       return String(aVal).localeCompare(String(bVal))
     }
   })) : []
 
-  const classComparisonData = []
+  if (loading) return <AnalyticsSkeleton />
+
+  if (!summary && !loading) {
+    return (
+      <div>
+        <PageHeader title="数据统计" />
+        <EmptyState
+          title="暂无数据"
+          description="请先完成文档批改后再查看统计数据"
+        />
+      </div>
+    )
+  }
 
   return (
     <div>
-      <Card style={{ marginBottom: 16 }}>
-        <Space>
-          <Button
-            icon={<DownloadOutlined />}
-            onClick={handleExport}
-            type="primary"
-          >
-            导出成绩
-          </Button>
-          <Button
-            icon={<DownloadOutlined />}
-            onClick={handleExportReports}
-          >
-            导出所有报告
-          </Button>
-        </Space>
-      </Card>
+      <PageHeader
+        title="数据统计"
+        extra={
+          <Space>
+            <Button icon={<DownloadOutlined />} onClick={handleExport} type="primary">导出成绩</Button>
+            <Button icon={<DownloadOutlined />} onClick={handleExportReports}>导出所有报告</Button>
+          </Space>
+        }
+      />
 
       {summary && (
-        <Row gutter={16} style={{ marginBottom: 24 }}>
-          <Col span={6}>
+        <Row gutter={[16, 16]} style={{ marginBottom: 24 }}>
+          <Col xs={12} sm={6}>
             <Card>
-              <div>总人数</div>
-              <div style={{ fontSize: '24px', fontWeight: 'bold' }}>{summary.total_students}</div>
+              <div style={{ fontSize: 13, color: 'var(--color-text-secondary)' }}>总人数</div>
+              <div style={{ fontSize: 24, fontWeight: 'bold', color: 'var(--color-text-primary)' }}>{summary.total_students}</div>
             </Card>
           </Col>
-          <Col span={6}>
+          <Col xs={12} sm={6}>
             <Card>
-              <div>已提交</div>
-              <div style={{ fontSize: '24px', fontWeight: 'bold', color: '#52c41a' }}>
-                {summary.submitted_count}
-              </div>
+              <div style={{ fontSize: 13, color: 'var(--color-text-secondary)' }}>已提交</div>
+              <div style={{ fontSize: 24, fontWeight: 'bold', color: 'var(--color-success)' }}>{summary.submitted_count}</div>
             </Card>
           </Col>
-          <Col span={6}>
+          <Col xs={12} sm={6}>
             <Card>
-              <div>未提交</div>
-              <div style={{ fontSize: '24px', fontWeight: 'bold', color: '#ff4d4f' }}>
-                {summary.not_submitted_count}
-              </div>
+              <div style={{ fontSize: 13, color: 'var(--color-text-secondary)' }}>未提交</div>
+              <div style={{ fontSize: 24, fontWeight: 'bold', color: 'var(--color-error)' }}>{summary.not_submitted_count}</div>
             </Card>
           </Col>
-          <Col span={6}>
+          <Col xs={12} sm={6}>
             <Card>
-              <div>平均分</div>
-              <div style={{ fontSize: '24px', fontWeight: 'bold', color: '#1890ff' }}>
-                {summary.average_score}
-              </div>
+              <div style={{ fontSize: 13, color: 'var(--color-text-secondary)' }}>平均分</div>
+              <div style={{ fontSize: 24, fontWeight: 'bold', color: 'var(--color-primary)' }}>{summary.average_score}</div>
             </Card>
           </Col>
         </Row>
@@ -233,22 +228,21 @@ const Analytics = () => {
               <YAxis />
               <Tooltip />
               <Legend />
-              <Bar dataKey="count" fill="#1890ff" />
+              <Bar dataKey="count" fill="var(--color-primary)" />
             </BarChart>
           </ResponsiveContainer>
         </Card>
       )}
 
-      {gradeTable.length > 0 && (
-        <Card title="详细成绩">
-          <Table
-            columns={gradeTableColumns}
-            dataSource={gradeTable.map((row, index) => ({ ...row, key: index }))}
-            pagination={{ pageSize: 20 }}
-            scroll={{ x: 'max-content' }}
-          />
-        </Card>
-      )}
+      <Card title="详细成绩">
+        <Table
+          columns={gradeTableColumns}
+          dataSource={gradeTable.map((row, index) => ({ ...row, key: index }))}
+          pagination={{ pageSize: 20 }}
+          scroll={{ x: 'max-content' }}
+          loading={loading}
+        />
+      </Card>
     </div>
   )
 }

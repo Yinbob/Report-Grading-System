@@ -11,7 +11,7 @@ from app.plagiarism.exceptions import (
     FingerprintIndexError,
     VectorIndexError,
 )
-from app.plagiarism.vector_index import VectorIndex
+from app.plagiarism.vector_index import VectorIndex, DualVectorIndex
 
 logger = get_plagiarism_logger("sync_index")
 
@@ -38,10 +38,14 @@ def index_history_document(db: Session, paper_id: str, file_path: str, start_fro
                 logger.warning("sync_index fingerprint failed paper_id=%s error=%s", paper_id, str(e))
         if app_settings.PLAGIARISM_USE_VECTOR and body:
             try:
-                vi = VectorIndex()
                 texts = [s.text for s in body]
                 types = [s.type for s in body]
-                vi.insert(paper_id, texts, para_types=types)
+                if getattr(app_settings, "PLAGIARISM_USE_DUAL_EMBEDDING", False):
+                    vi = DualVectorIndex()
+                    vi.insert_both(paper_id, texts, para_types=types)
+                else:
+                    vi = VectorIndex()
+                    vi.insert(paper_id, texts, para_types=types)
             except VectorIndexError as e:
                 logger.warning("sync_index vector failed paper_id=%s error=%s", paper_id, str(e))
     except PlagiarismPreprocessError as e:
@@ -95,7 +99,11 @@ def remove_history_document_index(db: Session, paper_id: str) -> None:
             logger.warning("sync_index fingerprint delete failed paper_id=%s error=%s", paper_id, str(e))
     if settings.PLAGIARISM_USE_VECTOR:
         try:
-            vi = VectorIndex()
-            vi.delete_by_paper_id(paper_id)
+            if getattr(settings, "PLAGIARISM_USE_DUAL_EMBEDDING", False):
+                vi = DualVectorIndex()
+                vi.delete_both(paper_id)
+            else:
+                vi = VectorIndex()
+                vi.delete_by_paper_id(paper_id)
         except VectorIndexError as e:
             logger.warning("sync_index vector delete failed paper_id=%s error=%s", paper_id, str(e))

@@ -43,6 +43,9 @@ async def batch_upload_submissions(
     files: List[UploadFile] = File(...),
     course_name: Optional[str] = Form(None),
     auto_grade: bool = Form(False),
+    vote_enabled: bool = Form(False),
+    vote_count: int = Form(3),
+    model_weights: str = Form(""),
     db: Session = Depends(get_db),
 ):
     if not files or len(files) == 0:
@@ -164,6 +167,11 @@ async def batch_upload_submissions(
     if auto_grade and uploaded_batch_result_ids:
         from app.models.batch_task import BatchGradingTask, BatchTaskStatus
 
+        try:
+            _weights = json.loads(model_weights) if model_weights else {}
+        except (ValueError, TypeError):
+            _weights = {}
+
         batch_task = BatchGradingTask(
             user_id=1,
             task_type="batch_upload_auto_grade",
@@ -173,6 +181,11 @@ async def batch_upload_submissions(
             status=BatchTaskStatus.PENDING,
             submission_ids_json=json.dumps(uploaded_batch_result_ids, ensure_ascii=False),
             failed_submission_ids_json=json.dumps([], ensure_ascii=False),
+            vote_config_json=json.dumps({
+                "enabled": vote_enabled,
+                "count": vote_count,
+                "weights": _weights,
+            }, ensure_ascii=False) if vote_enabled else None,
         )
         db.add(batch_task)
         db.commit()
@@ -192,6 +205,7 @@ async def batch_upload_submissions(
                 background_db.commit()
 
                 grader = AutoGrader(background_db, user_id=1)
+                grader.set_vote_config(enabled=vote_enabled, count=vote_count, weights=_weights)
                 active_rules = background_db.query(GradingRule).filter(GradingRule.is_active == True).all()
                 full_total_score = sum(float(r.max_score or 0.0) for r in active_rules)
                 full_sections = {

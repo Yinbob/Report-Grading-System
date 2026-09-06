@@ -9,6 +9,36 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from sqlalchemy.orm import Session
 
 from app.models.grading import GradingRule
+from app.config import settings
+
+
+def _apply_score_calibration(score: float, max_score: float) -> float:
+    """应用评分校准：缩放因子 + 最小扣分率
+    
+    Args:
+        score: 原始得分
+        max_score: 满分
+    
+    Returns:
+        校准后的得分
+    """
+    if not settings.GRADING_CALIBRATION_ENABLED:
+        return score
+    
+    # 1. 应用缩放因子
+    scaled_score = score * settings.GRADING_SCORE_SCALING_FACTOR
+    
+    # 2. 应用最小扣分率
+    if settings.GRADING_MIN_DEDUCTION_RATE > 0:
+        min_deduction = max_score * settings.GRADING_MIN_DEDUCTION_RATE
+        max_allowed_score = max_score - min_deduction
+        scaled_score = min(scaled_score, max_allowed_score)
+    
+    # 3. 应用最高分上限
+    if scaled_score > settings.GRADING_MAX_SCORE_CAP:
+        scaled_score = settings.GRADING_MAX_SCORE_CAP
+    
+    return max(0.0, round(scaled_score, 2))
 
 
 def clamp_ai_deduction(value: Any, max_score: float) -> float:
@@ -292,6 +322,11 @@ def merge_manual_and_ai_scores(
             else:
                 deduction = clamp_ai_deduction(deduction, max_score)
                 score = max(0.0, max_score - deduction)
+            
+            # 应用评分校准（缩放因子 + 最小扣分率）
+            score = _apply_score_calibration(score, max_score)
+            deduction = max_score - score
+            
             final[section_type] = {
                 "score": score,
                 "max_score": max_score,
@@ -300,6 +335,7 @@ def merge_manual_and_ai_scores(
                 "suggestion": ai_data.get("suggestion", ""),
                 "details": ai_data.get("details", []) if isinstance(ai_data.get("details"), list) else [],
                 "weight": weight,
+                "calibration_applied": settings.GRADING_CALIBRATION_ENABLED,
             }
 
     total = 0.0

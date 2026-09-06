@@ -17,6 +17,11 @@ if __name__ == "__main__":
             load_dotenv(env_file, encoding="utf-8", override=True)
         except ImportError:
             pass
+    # 必须在导入 faiss / torch 之前设置：faiss 与 transformers 的 OpenMP 线程并发冲突会导致
+    # SentenceTransformer.encode 永久挂起（表现为历史文档入库后向量索引为空、查重比对篇数为 0）。
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     cache = os.getenv("HF_HUB_CACHE", "D:/huggingface/hub")
     os.environ.setdefault("HF_HUB_CACHE", cache)
     os.environ.setdefault("TRANSFORMERS_OFFLINE", os.getenv("TRANSFORMERS_OFFLINE", "1"))

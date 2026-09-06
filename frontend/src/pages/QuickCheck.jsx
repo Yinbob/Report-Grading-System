@@ -1,8 +1,11 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import { Upload, Button, Card, Tabs, message, Progress, Table, Typography, Divider, Space, Tag, Collapse, Alert, Select, Popconfirm, Switch, Tooltip, Segmented } from 'antd'
-import { UploadOutlined, FileTextOutlined, SearchOutlined, DatabaseOutlined, DeleteOutlined } from '@ant-design/icons'
+import { UploadOutlined, FileTextOutlined, SearchOutlined, DatabaseOutlined, DeleteOutlined, SettingOutlined } from '@ant-design/icons'
 import api, { getErrorMessage } from '../services/api'
 import { formatApiDateTimeChina } from '../utils/formatApiDateTime'
+import PageHeader from '../components/PageHeader'
+import PollingProgressCard from '../components/PollingProgressCard'
+import EmptyState from '../components/EmptyState'
 import './QuickCheck.css'
 const { Title, Paragraph, Text } = Typography
 const { Panel } = Collapse
@@ -991,15 +994,12 @@ const QuickCheck = () => {
                 </>
               ),
               children: (
-            <Card title="文档查重" variant="borderless">
-              <Alert
-                message="提示"
-                description="上传Word文档，系统将与历史文档库进行比对查重。支持单个文件或批量文件夹上传。"
-                type="info"
-                showIcon
-                style={{ marginBottom: 16 }}
-                action={
-                  (checkResult || batchResults.size > 0) && (
+            <div>
+              <PageHeader
+                title="文档查重"
+                subtitle="上传Word文档，系统将与历史文档库进行比对查重。支持单个文件或批量文件夹上传。"
+                extra={
+                  (checkResult || batchResults.size > 0) ? (
                     <Button
                       size="small"
                       onClick={() => {
@@ -1015,7 +1015,7 @@ const QuickCheck = () => {
                     >
                       清除结果
                     </Button>
-                  )
+                  ) : null
                 }
               />
               
@@ -1033,29 +1033,6 @@ const QuickCheck = () => {
                         ]}
                       />
                     </Tooltip>
-                    {plagiarismCheckMode === 'mixed' && (
-                      <>
-                        <span>启用层：</span>
-                        <Tooltip title="语义查重层 = 对互查文档切块 + 重排（CrossEncoder）；批量互查不查历史库向量索引。关闭后走文本相似度回退。">
-                          <span>
-                            语义查重层 <Switch size="small" checked={useVector && useReranker} onChange={(v) => {
-                              setUseVector(v)
-                              setUseReranker(v)
-                              if (!v) {
-                                setUseLLMJudge(false)
-                              }
-                            }} />
-                          </span>
-                        </Tooltip>
-                        <Tooltip title="LLM语义终审。依赖语义查重层；使用系统中启用的模型配置（user_id=1）。">
-                          <span style={{ marginLeft: 8 }}>
-                            LLM语义终审 <Switch size="small" checked={useLLMJudge} disabled={!useVector || !useReranker} onChange={setUseLLMJudge} />
-                          </span>
-                        </Tooltip>
-                      </>
-                    )}
-                  </Space>
-                  <Space wrap align="center">
                     <Button
                       type={uploadMode === 'single' ? 'primary' : 'default'}
                       onClick={() => setUploadMode('single')}
@@ -1079,34 +1056,59 @@ const QuickCheck = () => {
                         ]}
                       />
                     )}
-                    {(uploadMode === 'single' || (uploadMode === 'batch' && batchCompareMode === 'vs_history')) && (
-                      <>
-                        <Tooltip
-                          title={
-                            plagiarismCheckMode === 'llm_only'
-                              ? '纯大模型查重：实际逐篇 LLM 比对数量与此处一致；选「全部」即对历史库中拉取到的全部候选比对。若需在服务端再加一道篇数上限，可配置环境变量 PLAGIARISM_LLM_ONLY_MAX_COMPARISONS（>0 时生效）。'
-                              : '从历史库取多少条文档参与查重；选「全部」不限制条数。'
-                          }
-                        >
-                          <span>对比范围：</span>
-                        </Tooltip>
-                        <Select
-                          value={maxDocs}
-                          placeholder="全部历史文档"
-                          style={{ width: 160 }}
-                          onChange={(v) => setMaxDocs(v ?? '')}
-                          options={[
-                            { value: '', label: '全部' },
-                            { value: 50, label: '最近50条' },
-                            { value: 100, label: '最近100条' },
-                            { value: 200, label: '最近200条' },
-                            { value: 500, label: '最近500条' },
-                            { value: 1000, label: '最近1000条' },
-                          ]}
-                        />
-                      </>
-                    )}
                   </Space>
+
+                  <Collapse
+                    ghost
+                    size="small"
+                    items={[{
+                      key: 'advanced',
+                      label: <span><SettingOutlined style={{ marginRight: 6 }} />高级选项</span>,
+                      children: (
+                        <Space wrap size={12}>
+                          {plagiarismCheckMode === 'mixed' && (
+                            <>
+                              <Tooltip title="对互查文档切块 + 重排（CrossEncoder）；批量互查不查历史库向量索引。关闭后走文本相似度回退。">
+                                <span>
+                                  语义查重层 <Switch size="small" checked={useVector && useReranker} onChange={(v) => {
+                                    setUseVector(v)
+                                    setUseReranker(v)
+                                    if (!v) setUseLLMJudge(false)
+                                  }} />
+                                </span>
+                              </Tooltip>
+                              <Tooltip title="LLM语义终审。依赖语义查重层；使用系统中启用的模型配置。">
+                                <span>
+                                  LLM语义终审 <Switch size="small" checked={useLLMJudge} disabled={!useVector || !useReranker} onChange={setUseLLMJudge} />
+                                </span>
+                              </Tooltip>
+                            </>
+                          )}
+                          {(uploadMode === 'single' || (uploadMode === 'batch' && batchCompareMode === 'vs_history')) && (
+                            <>
+                              <Tooltip title={plagiarismCheckMode === 'llm_only' ? '实际逐篇 LLM 比对数量与此处一致' : '从历史库取多少条文档参与查重'}>
+                                <span>对比范围：</span>
+                              </Tooltip>
+                              <Select
+                                value={maxDocs}
+                                placeholder="全部历史文档"
+                                style={{ width: 160 }}
+                                onChange={(v) => setMaxDocs(v ?? '')}
+                                options={[
+                                  { value: '', label: '全部' },
+                                  { value: 50, label: '最近50条' },
+                                  { value: 100, label: '最近100条' },
+                                  { value: 200, label: '最近200条' },
+                                  { value: 500, label: '最近500条' },
+                                  { value: 1000, label: '最近1000条' },
+                                ]}
+                              />
+                            </>
+                          )}
+                        </Space>
+                      ),
+                    }]}
+                  />
                 </Space>
               </div>
               
@@ -1409,7 +1411,7 @@ const QuickCheck = () => {
                   </Card>
                 </div>
               )}
-            </Card>
+            </div>
               ),
             },
             {

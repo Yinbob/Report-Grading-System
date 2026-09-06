@@ -2,6 +2,12 @@
 Application configuration settings
 """
 import os
+# 必须在导入 faiss / torch 之前设置：faiss 与 transformers 的 OpenMP 线程并发冲突会导致
+# SentenceTransformer.encode 永久挂起（表现为历史文档入库后向量索引为空、查重比对篇数为 0）。
+# run.py 也会设置；这里兜底覆盖 uvicorn 直接启动 app.main:app 的场景。
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 from pydantic_settings import BaseSettings
 from pydantic import Field, model_validator
 from typing import Optional
@@ -51,6 +57,12 @@ class Settings(BaseSettings):
     GRADE_SECTION_JSON_RETRY_ONCE: bool = True
     # 自动批改：与规则匹配成功且能提取到正文的章节数低于此值时记「不足章节」警告（可按课程规则条数在 .env 调小）
     GRADER_MIN_REQUIRED_MATCHED_SECTIONS: int = 8
+
+    # ---- AI评分校准 ----
+    GRADING_CALIBRATION_ENABLED: bool = False  # 是否启用评分校准
+    GRADING_SCORE_SCALING_FACTOR: float = 1.0  # 分数缩放因子（0.5-2.0，<1降低分数，>1提高分数）
+    GRADING_MIN_DEDUCTION_RATE: float = 0.0  # 最小扣分率（0-0.3，如0.05表示至少扣5%）
+    GRADING_MAX_SCORE_CAP: float = 100.0  # 单项最高分上限
 
     # LLM Configuration for Filename Extraction (文件名提取专用配置)
     # 如果未配置，将使用上面的默认配置
@@ -110,6 +122,14 @@ class Settings(BaseSettings):
     PLAGIARISM_USE_LLM_JUDGE: bool
     PLAGIARISM_EMBEDDING_BATCH_SIZE: int
     PLAGIARISM_MILVUS_DIM: int
+
+    # ---- 双模型投票查重 ----
+    PLAGIARISM_USE_DUAL_EMBEDDING: bool = False
+    PLAGIARISM_BGE_MODEL_2: Optional[str] = None
+    PLAGIARISM_MILVUS_DIM_2: Optional[int] = None
+    PLAGIARISM_DUAL_EMBEDDING_TOP_K: int = 80
+    PLAGIARISM_DUAL_FUSION_STRATEGY: str = "candidate_merge"
+    PLAGIARISM_DUAL_FUSION_ALPHA: float = 0.6
     PLAGIARISM_RERANKER_ALPHA: Optional[float] = 0.6
     PLAGIARISM_LLM_DISAGREE_THRESHOLD: Optional[float] = 0.2
     PLAGIARISM_INDEX_START_PAGE: Optional[int] = 1

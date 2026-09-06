@@ -23,6 +23,15 @@ router = APIRouter(prefix="/api/grading", tags=["grading"])
 logger = get_logger("grading")
 
 
+class BatchGradeRequest(BaseModel):
+    """批量批改请求（含投票配置）"""
+    result_ids: List[int]
+    vote_enabled: bool = False
+    vote_count: int = 3
+    model_weights: str = ""  # JSON: '{"1": 1.0, "2": 1.2}'
+
+
+
 def _strip_grading_result_from_teacher_metadata(doc: TeacherDocument) -> None:
     """新批改结果写入 batch_grading_results 后，避免 metadata 中旧 grading_result 与真源冲突。"""
     if not doc.metadata_json:
@@ -808,11 +817,19 @@ async def delete_batch_grading_result(
 
 @router.post("/batch-results/batch-grade")
 async def batch_grade_batch_results(
-    result_ids: List[int],
+    payload: "BatchGradeRequest",
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db)
 ):
     """批量批改多个批量批改结果"""
+    result_ids = payload.result_ids
+    vote_enabled = payload.vote_enabled
+    vote_count = payload.vote_count
+    try:
+        _weights = json.loads(payload.model_weights) if payload.model_weights else {}
+    except (ValueError, TypeError):
+        _weights = {}
+
     if not result_ids or len(result_ids) == 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -831,7 +848,6 @@ async def batch_grade_batch_results(
         )
 
     # 创建批量批改任务记录（用于进度跟踪）
-    import json
     from datetime import datetime
     batch_task = BatchGradingTask(
         user_id=1,
@@ -841,7 +857,12 @@ async def batch_grade_batch_results(
         failed_count=0,
         status=BatchTaskStatus.PENDING,
         submission_ids_json=json.dumps(result_ids, ensure_ascii=False),  # 这里存储的是batch_result_ids
-        failed_submission_ids_json=json.dumps([], ensure_ascii=False)
+        failed_submission_ids_json=json.dumps([], ensure_ascii=False),
+        vote_config_json=json.dumps({
+            "enabled": vote_enabled,
+            "count": vote_count,
+            "weights": _weights,
+        }, ensure_ascii=False) if vote_enabled else None,
     )
     db.add(batch_task)
     db.commit()
@@ -863,6 +884,7 @@ async def batch_grade_batch_results(
             background_db.commit()
 
             grader = AutoGrader(background_db, user_id=1)
+            grader.set_vote_config(enabled=vote_enabled, count=vote_count, weights=_weights)
 
             # 处理每个批改结果
             for result_id in result_ids:
@@ -1201,3 +1223,90 @@ async def get_batch_task_results(
         })
 
     return {"results": results}
+
+
+# ---- AI评分校准配置接口 ----
+
+class CalibrationConfigRequest(BaseModel):
+    """校准配置请求"""
+    enabled: bool = False
+    scaling_factor: float = 1.0
+    min_deduction_rate: float = 0.0
+    max_score_cap: float = 100.0
+
+
+@router.get("/calibration-config")
+async def get_calibration_config():
+    """获取校准配置"""
+    from app.config import settings
+    return {
+        "enabled": settings.GRADING_CALIBRATION_ENABLED,
+        "scaling_factor": settings.GRADING_SCORE_SCALING_FACTOR,
+        "min_deduction_rate": settings.GRADING_MIN_DEDUCTION_RATE,
+        "max_score_cap": settings.GRADING_MAX_SCORE_CAP,
+    }
+
+
+@router.post("/calibration-config")
+async def save_calibration_config(config: CalibrationConfigRequest):
+    """保存校准配置到 .env 文件"""
+    from pathlib import Path
+    from app.config import settings
+    
+    env_path = Path(__file__).parent.parent.parent / ".env"
+    
+    # 验证参数范围
+    if not (0.5 <= config.scaling_factor <= 2.0):
+        raise HTTPException(status_code=400, detail="缩放因子必须在 0.5-2.0 之间")
+    if not (0 <= config.min_deduction_rate <= 0.3):
+        raise HTTPException(status_code=400, detail="最小扣分率必须在 0-0.3 之间")
+    if not (80 <= config.max_score_cap <= 100):
+        raise HTTPException(status_code=400, detail="最高分上限必须在 80-100 之间")
+    
+    # 读取现有配置
+    lines = []
+    if env_path.exists():
+        with open(env_path, 'r', encoding='utf-8') as f:
+            lines = f.readlines()
+    
+    # 更新或添加配置
+    config_map = {
+        'GRADING_CALIBRATION_ENABLED': str(config.enabled).lower(),
+        'GRADING_SCORE_SCALING_FACTOR': str(config.scaling_factor),
+        'GRADING_MIN_DEDUCTION_RATE': str(config.min_deduction_rate),
+        'GRADING_MAX_SCORE_CAP': str(config.max_score_cap),
+    }
+    
+    new_lines = []
+    found_keys = set()
+    
+    for line in lines:
+        key = line.split('=')[0].strip() if '=' in line else ''
+        if key in config_map:
+            new_lines.append(f"{key}={config_map[key]}\n")
+            found_keys.add(key)
+        else:
+            new_lines.append(line)
+    
+    # 添加未找到的配置
+    for key, value in config_map.items():
+        if key not in found_keys:
+            new_lines.append(f"{key}={value}\n")
+    
+    # 写入文件
+    try:
+        with open(env_path, 'w', encoding='utf-8') as f:
+            f.writelines(new_lines)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"保存配置文件失败: {str(e)}")
+    
+    # 更新运行时配置
+    settings.GRADING_CALIBRATION_ENABLED = config.enabled
+    settings.GRADING_SCORE_SCALING_FACTOR = config.scaling_factor
+    settings.GRADING_MIN_DEDUCTION_RATE = config.min_deduction_rate
+    settings.GRADING_MAX_SCORE_CAP = config.max_score_cap
+    
+    logger.info(f"校准配置已保存: enabled={config.enabled}, scaling_factor={config.scaling_factor}, "
+                f"min_deduction_rate={config.min_deduction_rate}, max_score_cap={config.max_score_cap}")
+    
+    return {"success": True, "message": "配置保存成功"}

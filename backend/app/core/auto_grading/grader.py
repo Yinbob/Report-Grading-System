@@ -17,6 +17,35 @@ from app.utils.logger import get_logger, insufficient_sections_logger
 logger = get_logger("auto_grader")
 
 
+def _apply_score_calibration(score: float, max_score: float) -> float:
+    """应用评分校准：缩放因子 + 最小扣分率
+    
+    Args:
+        score: 原始得分
+        max_score: 满分
+    
+    Returns:
+        校准后的得分
+    """
+    if not settings.GRADING_CALIBRATION_ENABLED:
+        return score
+    
+    # 1. 应用缩放因子
+    scaled_score = score * settings.GRADING_SCORE_SCALING_FACTOR
+    
+    # 2. 应用最小扣分率
+    if settings.GRADING_MIN_DEDUCTION_RATE > 0:
+        min_deduction = max_score * settings.GRADING_MIN_DEDUCTION_RATE
+        max_allowed_score = max_score - min_deduction
+        scaled_score = min(scaled_score, max_allowed_score)
+    
+    # 3. 应用最高分上限
+    if scaled_score > settings.GRADING_MAX_SCORE_CAP:
+        scaled_score = settings.GRADING_MAX_SCORE_CAP
+    
+    return max(0.0, round(scaled_score, 2))
+
+
 def _is_template_or_instruction_heading(doc_section: str) -> bool:
     """
     课程模板、写作说明里的「伪章节标题」，不作为 document_elements 合并边界，
@@ -143,10 +172,75 @@ class AutoGrader:
 
         # Initialize section matcher with the same LLM client
         self.section_matcher = SectionMatcher(self.llm_client)
+
+        # 投票批改配置（默认关闭）
+        self._vote_enabled = False
+        self._vote_count = 1
+        self._model_weights: dict = {}
+        self._extra_llm_clients: List = []
     
     def set_config_id(self, config_id: Optional[int]):
         """Set the LLM config ID to use (for selecting specific config)"""
         self._config_id = config_id
+
+    def set_vote_config(
+        self,
+        enabled: bool = False,
+        count: int = 3,
+        weights: Optional[dict] = None,
+    ):
+        """配置多轮投票批改参数。
+
+        enabled: 是否开启投票
+        count: 同一模型模式下每个模型重复调用次数（1~5）
+        weights: 不同模型模式下各模型的权重，如 {"1": 1.0, "2": 1.2}
+        """
+        self._vote_enabled = bool(enabled)
+        try:
+            self._vote_count = max(1, min(5, int(count)))
+        except (TypeError, ValueError):
+            self._vote_count = 1
+        self._model_weights = weights or {}
+        self._extra_llm_clients = []
+
+        if not enabled:
+            return
+
+        # 不同模型模式：加载所有已配置的 LLM，创建额外客户端（降级到同模型模式时无需）
+        if not self.user_id:
+            return
+        all_configs = (
+            self.db.query(UserLLMConfig)
+            .filter(UserLLMConfig.user_id == self.user_id)
+            .all()
+        )
+        if len(all_configs) < 2:
+            # 只配置了一个模型：自动降级为同模型模式
+            return
+        active_id = getattr(self, "_config_id", None)
+        if active_id is None:
+            active = (
+                self.db.query(UserLLMConfig)
+                .filter(UserLLMConfig.user_id == self.user_id, UserLLMConfig.is_active == True)
+                .first()
+            )
+            active_id = active.id if active else None
+        for cfg in all_configs:
+            if cfg.id == active_id:
+                continue
+            try:
+                api_key = decrypt_api_key(cfg.api_key, settings.SECRET_KEY) or cfg.api_key
+                client = LLMClient(
+                    api_key=api_key,
+                    api_base=cfg.api_base,
+                    model=cfg.model,
+                    timeout=cfg.timeout,
+                    max_retries=cfg.max_retries,
+                    request_interval_seconds=cfg.request_interval_seconds,
+                )
+                self._extra_llm_clients.append((cfg.id, client))
+            except Exception as e:
+                logger.warning("加载额外 LLM 配置失败 config_id=%s error=%s", cfg.id, str(e))
     
     async def grade_submission(
         self,
@@ -516,6 +610,10 @@ class AutoGrader:
             student_name=student_name,
             course_name=course_name,
             report_title=report_title,
+            vote_enabled=self._vote_enabled,
+            vote_count=self._vote_count if self._vote_enabled else 1,
+            extra_clients=self._extra_llm_clients if self._vote_enabled else None,
+            model_weights=self._model_weights if self._vote_enabled else {},
         )
 
         # 未匹配到文档章节的规则：不调用大模型，按「该节未匹配」记满分扣减（得分为 0）
@@ -577,6 +675,10 @@ class AutoGrader:
                     raw_deduction = result.get('score_deduction', 0)
                     deduction = clamp_ai_deduction(raw_deduction, max_score)
                     score = max(0, max_score - deduction)
+                
+                # 应用评分校准（缩放因子 + 最小扣分率）
+                score = _apply_score_calibration(score, max_score)
+                deduction = max_score - score
 
                 detailed_scores[section_type] = {
                     'score': score,
@@ -587,6 +689,7 @@ class AutoGrader:
                     'suggestion': result.get('suggestion', ''),
                     'examples': result.get('examples', []),
                     'details': result.get('details', []),
+                    'calibration_applied': settings.GRADING_CALIBRATION_ENABLED,
                 }
 
                 total_score += score
