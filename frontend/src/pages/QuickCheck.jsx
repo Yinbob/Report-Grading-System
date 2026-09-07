@@ -1444,7 +1444,7 @@ const QuickCheck = () => {
                       { value: 0.99, label: '99%' },
                     ]}
                   />
-                  <span style={{ color: '#888' }}>相似度超过此值视为重复，拒绝上传</span>
+                  <span style={{ color: 'var(--color-text-tertiary)' }}>相似度超过此值视为重复，拒绝上传</span>
                 </Space>
                 <Space>
                   <Button

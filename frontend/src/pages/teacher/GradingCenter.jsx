@@ -918,7 +918,7 @@ const GradingCenter = () => {
                   <span>{batchProgress.completed} / {batchProgress.total}</span>
                 </div>
                 {batchProgress.current && (
-                  <div style={{ marginBottom: 8, color: '#999', fontSize: '12px' }}>
+                  <div style={{ marginBottom: 8, color: 'var(--color-text-tertiary)', fontSize: '12px' }}>
                     {batchProgress.current}
                   </div>
                 )}
@@ -994,7 +994,7 @@ const GradingCenter = () => {
                     style={{ width: 120 }}
                   />
                 </Space>
-                <div style={{ fontSize: 12, color: '#999', marginTop: 4 }}>
+                <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginTop: 4 }}>
                   {scalingFactor < 1
                     ? `效果：降低 ${((1 - scalingFactor) * 100).toFixed(0)}% 分数`
                     : scalingFactor > 1
@@ -1023,7 +1023,7 @@ const GradingCenter = () => {
                     parser={value => parseFloat(value) / 100 || 0}
                   />
                 </Space>
-                <div style={{ fontSize: 12, color: '#999', marginTop: 4 }}>
+                <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginTop: 4 }}>
                   效果：每个章节至少扣 {(minDeductionRate * 100).toFixed(0)}% 分数
                 </div>
               </div>
@@ -1068,7 +1068,7 @@ const GradingCenter = () => {
                     key: 'changePercent',
                     width: 60,
                     render: (val) => (
-                      <span style={{ color: parseFloat(val) < 0 ? '#cf1322' : parseFloat(val) > 0 ? '#3f8600' : '#666' }}>
+                      <span style={{ color: parseFloat(val) < 0 ? 'var(--color-error)' : parseFloat(val) > 0 ? 'var(--color-success)' : 'var(--color-text-secondary)' }}>
                         {val}%
                       </span>
                     ),
@@ -1078,7 +1078,7 @@ const GradingCenter = () => {
                 pagination={false}
                 scroll={{ y: 200 }}
               />
-              <div style={{ fontSize: 12, color: '#999', marginTop: 8 }}>
+              <div style={{ fontSize: 12, color: 'var(--color-text-tertiary)', marginTop: 8 }}>
                 * 预览基于当前配置参数计算
               </div>
             </Card>

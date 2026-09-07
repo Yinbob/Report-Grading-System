@@ -9,9 +9,12 @@ import {
   SearchOutlined,
   DatabaseOutlined,
   MenuOutlined,
+  MoonOutlined,
+  SunOutlined,
 } from '@ant-design/icons'
 import ErrorBoundary from '../components/ErrorBoundary'
 import { PageSkeleton } from '../components/PageSkeleton'
+import { useTheme } from '../main'
 
 const GradingCenter = lazy(() => import('../pages/teacher/GradingCenter'))
 const GradingWorkspace = lazy(() => import('../pages/teacher/GradingWorkspace'))
@@ -29,6 +32,7 @@ const TeacherLayout = () => {
   const location = useLocation()
   const user = { name: '用户' }
   const [collapsed, setCollapsed] = useState(false)
+  const { theme, toggleTheme } = useTheme()
 
   const menuItems = useMemo(() => [
     { key: '/teacher/grading', icon: <EditOutlined />, label: '批改中心' },
@@ -57,15 +61,17 @@ const TeacherLayout = () => {
     <Layout style={{ minHeight: '100vh' }}>
       <Header
         style={{
-          background: '#fff',
-          borderBottom: '1px solid #E2E8F0',
+          background: 'var(--glass-bg)',
+          backdropFilter: 'blur(var(--glass-blur))',
+          WebkitBackdropFilter: 'blur(var(--glass-blur))',
+          borderBottom: '1px solid var(--glass-border)',
+          boxShadow: 'var(--glass-shadow)',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
           padding: '0 24px',
           height: 56,
           lineHeight: '56px',
-          boxShadow: '0 1px 2px rgba(0,0,0,0.05)',
           position: 'sticky',
           top: 0,
           zIndex: 100,
@@ -86,21 +92,28 @@ const TeacherLayout = () => {
             style={{
               fontSize: 16,
               fontWeight: 600,
-              color: '#1E293B',
+              color: 'var(--color-text-primary)',
               letterSpacing: '-0.01em',
             }}
           >
             课程批改系统
           </span>
         </div>
-        <div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
+          <Button
+            type="text"
+            icon={theme === 'light' ? <MoonOutlined /> : <SunOutlined />}
+            onClick={toggleTheme}
+            style={{ fontSize: 18 }}
+            title={theme === 'light' ? '切换到深色模式' : '切换到浅色模式'}
+          />
           <Dropdown
             menu={{ items: [{ key: 'profile', icon: <UserOutlined />, label: '个人信息' }], onClick: handleUserMenuClick }}
             placement="bottomRight"
           >
             <div style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Avatar size={28} icon={<UserOutlined />} style={{ backgroundColor: '#4F46E5' }} />
-              <span style={{ fontSize: 14, color: '#64748B' }}>{user?.name}</span>
+              <Avatar size={28} icon={<UserOutlined />} style={{ backgroundColor: 'var(--color-primary)' }} />
+              <span style={{ fontSize: 14, color: 'var(--color-text-secondary)' }}>{user?.name}</span>
             </div>
           </Dropdown>
         </div>
@@ -115,7 +128,12 @@ const TeacherLayout = () => {
           collapsible
           collapsed={collapsed}
           onCollapse={setCollapsed}
-          style={{ background: '#fff', borderRight: '1px solid #F1F5F9' }}
+          style={{
+            background: 'var(--glass-bg)',
+            backdropFilter: 'blur(var(--glass-blur))',
+            WebkitBackdropFilter: 'blur(var(--glass-blur))',
+            borderRight: '1px solid var(--glass-border)',
+          }}
         >
           <Menu
             mode="inline"
@@ -125,28 +143,30 @@ const TeacherLayout = () => {
               navigate(key)
               if (collapsed) setCollapsed(false)
             }}
-            style={{ height: '100%', borderRight: 0, paddingTop: 8 }}
+            style={{ height: '100%', borderRight: 0, paddingTop: 8, background: 'transparent' }}
           />
         </Sider>
 
-        <Layout style={{ background: '#F8FAFC' }}>
+        <Layout style={{ background: 'var(--color-bg-layout)' }}>
           <Content style={{ padding: 24, minHeight: 'calc(100vh - 56px)' }}>
-            <ErrorBoundary>
-              <Suspense fallback={<PageSkeleton />}>
-                <Routes>
-                  <Route path="grading" element={<GradingCenter />} />
-                  <Route path="grading/document/:documentId" element={<GradingWorkspace />} />
-                  <Route path="grading/batch/:batchResultId" element={<GradingWorkspace />} />
-                  <Route path="analytics" element={<Analytics />} />
-                  <Route path="quick-check" element={<QuickCheck />} />
-                  <Route path="rules" element={<RuleConfig />} />
-                  <Route path="llm-config" element={<LLMConfig />} />
-                  <Route path="database-config" element={<DatabaseConfig />} />
-                  <Route path="profile" element={<Profile />} />
-                  <Route path="" element={<Navigate to="/teacher/grading" replace />} />
-                </Routes>
-              </Suspense>
-            </ErrorBoundary>
+            <div className="page-transition-wrapper">
+              <ErrorBoundary>
+                <Suspense fallback={<PageSkeleton />}>
+                  <Routes>
+                    <Route path="grading" element={<GradingCenter />} />
+                    <Route path="grading/document/:documentId" element={<GradingWorkspace />} />
+                    <Route path="grading/batch/:batchResultId" element={<GradingWorkspace />} />
+                    <Route path="analytics" element={<Analytics />} />
+                    <Route path="quick-check" element={<QuickCheck />} />
+                    <Route path="rules" element={<RuleConfig />} />
+                    <Route path="llm-config" element={<LLMConfig />} />
+                    <Route path="database-config" element={<DatabaseConfig />} />
+                    <Route path="profile" element={<Profile />} />
+                    <Route path="" element={<Navigate to="/teacher/grading" replace />} />
+                  </Routes>
+                </Suspense>
+              </ErrorBoundary>
+            </div>
           </Content>
         </Layout>
       </Layout>

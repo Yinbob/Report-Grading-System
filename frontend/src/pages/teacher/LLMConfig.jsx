@@ -334,7 +334,7 @@ const LLMConfig = () => {
         />
 
         {activeConfig && (
-          <Card size="small" style={{ marginBottom: 24, backgroundColor: '#f6ffed' }}>
+          <Card size="small" style={{ marginBottom: 24, backgroundColor: 'var(--color-success-bg, #f6ffed)' }}>
             <Descriptions column={2} bordered size="small">
               <Descriptions.Item label="当前激活配置">{activeConfig.config_name}</Descriptions.Item>
               <Descriptions.Item label="提供商">{activeConfig.provider_name}</Descriptions.Item>

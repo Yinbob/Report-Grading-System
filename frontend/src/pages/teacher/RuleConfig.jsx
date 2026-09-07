@@ -378,7 +378,7 @@ const RuleConfig = () => {
               上传测试文档
             </Button>
           </Upload>
-          <div style={{ marginTop: 8, color: '#999' }}>
+          <div style={{ marginTop: 8, color: 'var(--color-text-tertiary)' }}>
             上传一个测试文档来测试规则效果
           </div>
         </div>
@@ -400,7 +400,7 @@ const RuleConfig = () => {
                 {testResult.result.llm_response && (
                   <div>
                     <h4>LLM响应：</h4>
-                    <pre style={{ background: '#f5f5f5', padding: 12, borderRadius: 4, maxHeight: 300, overflow: 'auto' }}>
+                    <pre style={{ background: 'var(--color-bg-secondary)', padding: 12, borderRadius: 4, maxHeight: 300, overflow: 'auto' }}>
                       {JSON.stringify(testResult.result.llm_response, null, 2)}
                     </pre>
                   </div>
@@ -409,14 +409,14 @@ const RuleConfig = () => {
                 {testResult.result.section_content_preview && (
                   <div style={{ marginTop: 16 }}>
                     <h4>章节内容预览（章节类型: {testResult.result.section_type}）：</h4>
-                    <div style={{ background: '#f5f5f5', padding: 12, borderRadius: 4, maxHeight: 200, overflow: 'auto', whiteSpace: 'pre-wrap' }}>
+                    <div style={{ background: 'var(--color-bg-secondary)', padding: 12, borderRadius: 4, maxHeight: 200, overflow: 'auto', whiteSpace: 'pre-wrap' }}>
                       {testResult.result.section_content_preview}
                     </div>
                   </div>
                 )}
               </div>
             ) : (
-              <div style={{ color: 'red' }}>
+              <div style={{ color: 'var(--color-error)' }}>
                 {testResult.message}
               </div>
             )}
@@ -485,7 +485,7 @@ const RuleConfig = () => {
               上传文件
             </Button>
           </Upload>
-          <div style={{ marginTop: 8, color: '#999', fontSize: '12px' }}>
+          <div style={{ marginTop: 8, color: 'var(--color-text-tertiary)', fontSize: '12px' }}>
             上传包含评分规则的文件，系统将使用AI自动提取规则信息（支持任意格式）
           </div>
         </div>
@@ -546,7 +546,7 @@ const RuleConfig = () => {
                 <div style={{ marginTop: 16 }}>
                   <strong>提示词模板预览：</strong>
                   <div style={{ 
-                    background: '#f5f5f5', 
+                    background: 'var(--color-bg-secondary)', 
                     padding: 12, 
                     borderRadius: 4, 
                     maxHeight: 200, 

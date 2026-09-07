@@ -4,7 +4,7 @@ import react from '@vitejs/plugin-react'
 export default defineConfig({
   plugins: [react()],
   server: {
-    port: 3000,
+    port: 3001,
     // 禁用HTTP缓存，避免缓存问题
     headers: {
       'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
@@ -36,4 +36,3 @@ export default defineConfig({
   // 清除Vite缓存
   clearScreen: false
 })
-

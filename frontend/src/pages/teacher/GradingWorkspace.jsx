@@ -123,7 +123,7 @@ function AISectionPanelHeader({ sectionName, maxScore, gradingFailed, unmatchedS
         </Tag>
         {unmatchedSection && <Tag color="default">未匹配文档章节</Tag>}
         {showFailedTag && <Tag color="red">AI评分失败·请人工复核</Tag>}
-        <span style={{ color: '#999', fontSize: '12px' }}>
+        <span style={{ color: 'var(--color-text-tertiary)', fontSize: '12px' }}>
           扣{dispDeduction.toFixed(1)}分
         </span>
       </Space>
@@ -813,7 +813,7 @@ const GradingWorkspace = () => {
     width: '100%',
     flex: 1,
     minHeight: 0,
-    border: '1px solid #d9d9d9',
+    border: '1px solid var(--color-border)',
     borderRadius: 4,
     display: 'block',
   }
@@ -897,16 +897,16 @@ const GradingWorkspace = () => {
               minHeight: workspaceStemHeight,
               maxHeight: workspaceStemHeight,
               overflowY: 'visible',
-              background: '#fff',
+              background: 'var(--color-bg-container)',
               borderRadius: 12,
-              border: '1px solid #F1F5F9',
+              border: '1px solid var(--color-border-light)',
             }}
           >
             <Tabs
               defaultActiveKey="grading"
               size="small"
               style={{ height: '100%', display: 'flex', flexDirection: 'column' }}
-              tabBarStyle={{ padding: '0 16px', marginBottom: 0, borderBottom: '1px solid #F1F5F9' }}
+              tabBarStyle={{ padding: '0 16px', marginBottom: 0, borderBottom: '1px solid var(--color-border-light)' }}
               items={[
                 {
                   key: 'grading',
@@ -954,7 +954,7 @@ const GradingWorkspace = () => {
                                 const aiStored = aiSuggestionForDisplay(manualScoresCache[sectionType])
                                 const aiHint = aiStored || aiComment
                                 return (
-                                  <div key={rule.id} style={{ marginBottom: 16, padding: 12, border: '1px solid #F1F5F9', borderRadius: 8 }}>
+                                  <div key={rule.id} style={{ marginBottom: 16, padding: 12, border: '1px solid var(--color-border-light)', borderRadius: 8 }}>
                                     <Form.Item
                                       name={`score_${sectionType}`}
                                       label={
@@ -1006,7 +1006,7 @@ const GradingWorkspace = () => {
                           })()}
                           {gradingRules.length > 0 && (
                             <Form.Item label="总分预览">
-                              <div style={{ padding: 12, background: '#F8FAFC', borderRadius: 8 }}>
+                              <div style={{ padding: 12, background: 'var(--color-bg-secondary)', borderRadius: 8 }}>
                                 <div style={{ fontSize: 18, fontWeight: 'bold', color: 'var(--color-primary)' }}>
                                   总分: {totalScore.toFixed(2)} 分
                                 </div>
@@ -1211,10 +1211,10 @@ const GradingWorkspace = () => {
       <Affix offsetBottom={0}>
         <div
           style={{
-            background: '#fff',
+            background: 'var(--color-bg-container)',
             padding: '12px 16px',
-            borderTop: '1px solid #F1F5F9',
-            boxShadow: '0 -4px 12px rgba(0,0,0,0.06)',
+            borderTop: '1px solid var(--color-border-light)',
+            boxShadow: '0 -4px 12px var(--glass-shadow)',
             display: 'flex',
             justifyContent: 'center',
           }}
